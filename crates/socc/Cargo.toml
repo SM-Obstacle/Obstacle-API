@@ -19,7 +19,10 @@ sea-orm = { workspace = true }
 chrono = { workspace = true }
 player-map-ranking = { path = "../player-map-ranking" }
 
+[dev-dependencies]
+test-env = { path = "../test-env" }
+
 [features]
 default = []
-mysql = ["records-lib/mysql"]
-postgres = ["records-lib/postgres"]
+mysql = ["records-lib/mysql", "test-env/mysql"]
+postgres = ["records-lib/postgres", "test-env/postgres"]

@@ -1,7 +1,6 @@
 use async_graphql::connection::CursorType;
-use chrono::TimeZone;
 use deadpool_redis::redis::{self, ToSingleRedisArg};
-use entity::{map_periodic_ranking, maps, players, ranking_period};
+use entity::{map_ranking_score, maps, players};
 use mkenv::Layer as _;
 use rand::RngExt;
 use records_lib::RedisConnection;
@@ -10,7 +9,12 @@ use sea_orm::{ActiveValue::Set, EntityTrait};
 use crate::{
     config::InitError,
     cursors::{ConnectionParameters, F64Cursor},
-    objects::root::get_maps_connection,
+    objects::{
+        root::{PlayerMapRankingCursor, get_maps_connection},
+        sort::PlayerMapRankingSort,
+        sort_order::SortOrder,
+        sortable_fields::PlayerMapRankingSortableField,
+    },
     utils::connection_input::ConnectionInputBuilder,
 };
 
@@ -100,47 +104,15 @@ async fn default_page() -> anyhow::Result<()> {
         ..Default::default()
     });
 
-    let periods = [
-        ranking_period::ActiveModel {
-            period_id: Set(1),
-            period_date: Set(chrono::Utc
-                .with_ymd_and_hms(2025, 8, 17, 00, 00, 00)
-                .unwrap()
-                .naive_utc()),
-            is_global: Set(false),
-        },
-        ranking_period::ActiveModel {
-            period_id: Set(2),
-            period_date: Set(chrono::Utc
-                .with_ymd_and_hms(2026, 8, 17, 00, 00, 00)
-                .unwrap()
-                .naive_utc()),
-            is_global: Set(false),
-        },
-        // A newer global period, which must be ignored
-        ranking_period::ActiveModel {
-            period_id: Set(3),
-            period_date: Set(chrono::Utc
-                .with_ymd_and_hms(2026, 9, 17, 00, 00, 00)
-                .unwrap()
-                .naive_utc()),
-            is_global: Set(true),
-        },
-    ];
-
     let map_scores = (0..map_amount)
-        .map(|i| map_periodic_ranking::ActiveModel {
-            period_id: Set(1),
-            map_id: Set((i + 1) as _),
-            score: Set(f64::MAX),
-        })
-        .chain((0..map_amount).map(|i| map_periodic_ranking::ActiveModel {
-            period_id: Set(2),
+        .map(|i| map_ranking_score::ActiveModel {
+            is_global: Set(false),
             map_id: Set((i + 1) as _),
             score: Set((map_amount - i) as _),
-        }))
-        .chain((0..map_amount).map(|i| map_periodic_ranking::ActiveModel {
-            period_id: Set(3),
+        })
+        // The global scores, which must be ignored
+        .chain((0..map_amount).map(|i| map_ranking_score::ActiveModel {
+            is_global: Set(true),
             map_id: Set((i + 1) as _),
             score: Set(f64::MAX),
         }));
@@ -150,10 +122,7 @@ async fn default_page() -> anyhow::Result<()> {
     test_env::wrap(async |db| {
         players::Entity::insert(author).exec(&db.sql_conn).await?;
         maps::Entity::insert_many(maps).exec(&db.sql_conn).await?;
-        ranking_period::Entity::insert_many(periods)
-            .exec(&db.sql_conn)
-            .await?;
-        map_periodic_ranking::Entity::insert_many(map_scores)
+        map_ranking_score::Entity::insert_many(map_scores)
             .exec(&db.sql_conn)
             .await?;
 
@@ -259,34 +228,15 @@ async fn test_first_x_after_y(
         ..Default::default()
     });
 
-    let periods = [
-        ranking_period::ActiveModel {
-            period_id: Set(1),
-            period_date: Set(chrono::Utc
-                .with_ymd_and_hms(2025, 8, 17, 00, 00, 00)
-                .unwrap()
-                .naive_utc()),
-            is_global: Set(false),
-        },
-        ranking_period::ActiveModel {
-            period_id: Set(2),
-            period_date: Set(chrono::Utc
-                .with_ymd_and_hms(2026, 8, 17, 00, 00, 00)
-                .unwrap()
-                .naive_utc()),
-            is_global: Set(false),
-        },
-    ];
-
     let map_scores = (0..params.map_amount)
-        .map(|i| map_periodic_ranking::ActiveModel {
-            period_id: Set(1),
+        .map(|i| map_ranking_score::ActiveModel {
+            is_global: Set(true),
             map_id: Set((i + 1) as _),
             score: Set(f64::MAX),
         })
         .chain(
-            (0..params.map_amount).map(|i| map_periodic_ranking::ActiveModel {
-                period_id: Set(2),
+            (0..params.map_amount).map(|i| map_ranking_score::ActiveModel {
+                is_global: Set(false),
                 map_id: Set((i + 1) as _),
                 score: Set((params.map_amount - i) as _),
             }),
@@ -297,10 +247,7 @@ async fn test_first_x_after_y(
     test_env::wrap(async |db| {
         players::Entity::insert(author).exec(&db.sql_conn).await?;
         maps::Entity::insert_many(maps).exec(&db.sql_conn).await?;
-        ranking_period::Entity::insert_many(periods)
-            .exec(&db.sql_conn)
-            .await?;
-        map_periodic_ranking::Entity::insert_many(map_scores)
+        map_ranking_score::Entity::insert_many(map_scores)
             .exec(&db.sql_conn)
             .await?;
 
@@ -415,34 +362,15 @@ async fn test_last_x_before_y(
         ..Default::default()
     });
 
-    let periods = [
-        ranking_period::ActiveModel {
-            period_id: Set(1),
-            period_date: Set(chrono::Utc
-                .with_ymd_and_hms(2025, 8, 17, 00, 00, 00)
-                .unwrap()
-                .naive_utc()),
-            is_global: Set(false),
-        },
-        ranking_period::ActiveModel {
-            period_id: Set(2),
-            period_date: Set(chrono::Utc
-                .with_ymd_and_hms(2026, 8, 17, 00, 00, 00)
-                .unwrap()
-                .naive_utc()),
-            is_global: Set(false),
-        },
-    ];
-
     let map_scores = (0..params.map_amount)
-        .map(|i| map_periodic_ranking::ActiveModel {
-            period_id: Set(1),
+        .map(|i| map_ranking_score::ActiveModel {
+            is_global: Set(true),
             map_id: Set((i + 1) as _),
             score: Set(f64::MAX),
         })
         .chain(
-            (0..params.map_amount).map(|i| map_periodic_ranking::ActiveModel {
-                period_id: Set(2),
+            (0..params.map_amount).map(|i| map_ranking_score::ActiveModel {
+                is_global: Set(false),
                 map_id: Set((i + 1) as _),
                 score: Set((params.map_amount - i) as _),
             }),
@@ -453,10 +381,7 @@ async fn test_last_x_before_y(
     test_env::wrap(async |db| {
         players::Entity::insert(author).exec(&db.sql_conn).await?;
         maps::Entity::insert_many(maps).exec(&db.sql_conn).await?;
-        ranking_period::Entity::insert_many(periods)
-            .exec(&db.sql_conn)
-            .await?;
-        map_periodic_ranking::Entity::insert_many(map_scores)
+        map_ranking_score::Entity::insert_many(map_scores)
             .exec(&db.sql_conn)
             .await?;
 
@@ -701,34 +626,21 @@ async fn paginate_through_equal_scores() -> anyhow::Result<()> {
         ..Default::default()
     });
 
-    let period = ranking_period::ActiveModel {
-        period_id: Set(1),
-        period_date: Set(chrono::Utc
-            .with_ymd_and_hms(2026, 8, 17, 00, 00, 00)
-            .unwrap()
-            .naive_utc()),
-        is_global: Set(false),
-    };
-
-    let map_scores =
-        scores
-            .iter()
-            .enumerate()
-            .map(|(i, score)| map_periodic_ranking::ActiveModel {
-                period_id: Set(1),
-                map_id: Set((i + 1) as _),
-                score: Set(*score),
-            });
+    let map_scores = scores
+        .iter()
+        .enumerate()
+        .map(|(i, score)| map_ranking_score::ActiveModel {
+            is_global: Set(false),
+            map_id: Set((i + 1) as _),
+            score: Set(*score),
+        });
 
     let source = gen_map_ranking_key();
 
     test_env::wrap(async |db| {
         players::Entity::insert(author).exec(&db.sql_conn).await?;
         maps::Entity::insert_many(maps).exec(&db.sql_conn).await?;
-        ranking_period::Entity::insert(period)
-            .exec(&db.sql_conn)
-            .await?;
-        map_periodic_ranking::Entity::insert_many(map_scores)
+        map_ranking_score::Entity::insert_many(map_scores)
             .exec(&db.sql_conn)
             .await?;
 
@@ -788,6 +700,199 @@ async fn paginate_through_equal_scores() -> anyhow::Result<()> {
                 (2, 2),
             ],
         );
+
+        anyhow::Ok(())
+    })
+    .await
+}
+
+/// A map of a page, as `(id, score, rank)`.
+type PageMap = (u32, f64, i32);
+
+/// Fetches all the pages of maps, 2 maps at a time.
+///
+/// It paginates forward from the start if `before` is `None`, otherwise backward from `before`.
+/// Returns the maps in the order of the ranking, with their cursor.
+async fn fetch_all_pages(
+    db: &records_lib::Database,
+    redis_conn: &mut RedisConnection,
+    source: &str,
+    sort: Option<PlayerMapRankingSort>,
+    before: Option<PlayerMapRankingCursor>,
+) -> anyhow::Result<Vec<(PageMap, String)>> {
+    const PAGE_SIZE: usize = 2;
+
+    let backward = before.is_some();
+    let mut maps = Vec::new();
+    let mut cursor = before;
+    loop {
+        let params = if backward {
+            ConnectionParameters {
+                last: Some(PAGE_SIZE),
+                before: cursor.take(),
+                ..Default::default()
+            }
+        } else {
+            ConnectionParameters {
+                first: Some(PAGE_SIZE),
+                after: cursor.take(),
+                ..Default::default()
+            }
+        };
+        let page = get_maps_connection(
+            &db.sql_conn,
+            redis_conn,
+            ConnectionInputBuilder::new(params)
+                .with_sort(sort)
+                .build(source.to_owned()),
+        )
+        .await?;
+
+        let has_more = if backward {
+            page.has_previous_page
+        } else {
+            page.has_next_page
+        };
+        let edges = page
+            .edges
+            .into_iter()
+            .map(|edge| {
+                (
+                    (edge.node.map.inner.id, edge.node.score, edge.node.rank),
+                    edge.cursor.0,
+                )
+            })
+            .collect::<Vec<_>>();
+        let next_cursor = if backward {
+            edges.first()
+        } else {
+            edges.last()
+        }
+        .map(|(_, cursor)| PlayerMapRankingCursor::decode_cursor(cursor))
+        .transpose()?;
+
+        if backward {
+            maps.splice(0..0, edges);
+        } else {
+            maps.extend(edges);
+        }
+
+        match next_cursor {
+            Some(next) if has_more => cursor = Some(next),
+            _ => break,
+        }
+    }
+
+    Ok(maps)
+}
+
+/// The maps without a row in the scores table have a score of 0, and are listed after the
+/// others, with every pagination direction and sort order.
+#[tokio::test]
+async fn unscored_maps() -> anyhow::Result<()> {
+    setup();
+
+    let author = players::ActiveModel {
+        id: Set(1),
+        login: Set("boogalogin".to_owned()),
+        name: Set("booganame".to_owned()),
+        role: Set(0),
+        ..Default::default()
+    };
+
+    let maps = (1..=6).map(|id| maps::ActiveModel {
+        id: Set(id),
+        game_id: Set(format!("map_{id}_uid")),
+        name: Set(format!("map_{id}_name")),
+        player_id: Set(1),
+        ..Default::default()
+    });
+
+    // Maps 1 to 3 have a periodic score, maps 4 to 6 don't. Map 5 has a global score, which
+    // must be ignored.
+    let map_scores = [(1, 30.), (2, 20.), (3, 10.)]
+        .into_iter()
+        .map(|(id, score)| map_ranking_score::ActiveModel {
+            is_global: Set(false),
+            map_id: Set(id),
+            score: Set(score),
+        })
+        .chain([map_ranking_score::ActiveModel {
+            is_global: Set(true),
+            map_id: Set(5),
+            score: Set(50.),
+        }]);
+
+    let source = gen_map_ranking_key();
+
+    test_env::wrap(async |db| {
+        players::Entity::insert(author).exec(&db.sql_conn).await?;
+        maps::Entity::insert_many(maps).exec(&db.sql_conn).await?;
+        map_ranking_score::Entity::insert_many(map_scores)
+            .exec(&db.sql_conn)
+            .await?;
+
+        // Map 6 was created after the last ranking update, so it's missing from Redis.
+        let mut redis_conn = db.redis_pool.get().await?;
+        fill_redis_lb(
+            &mut redis_conn,
+            &source,
+            [(1, 30.), (2, 20.), (3, 10.), (4, 0.), (5, 0.)],
+        )
+        .await?;
+
+        let by_rank: Vec<PageMap> = vec![
+            (1, 30., 1),
+            (2, 20., 2),
+            (3, 10., 3),
+            (6, 0., 4),
+            (5, 0., 4),
+            (4, 0., 4),
+        ];
+        let by_rank_reversed = by_rank.iter().rev().copied().collect::<Vec<_>>();
+        let by_name = by_rank[..3]
+            .iter()
+            .copied()
+            .chain([(4, 0., 4), (5, 0., 4), (6, 0., 4)])
+            .collect::<Vec<_>>();
+
+        let sort = |field, order| Some(PlayerMapRankingSort { field, order });
+        let cases = [
+            (None, by_rank),
+            (
+                sort(
+                    PlayerMapRankingSortableField::Rank,
+                    Some(SortOrder::Descending),
+                ),
+                by_rank_reversed,
+            ),
+            (sort(PlayerMapRankingSortableField::Name, None), by_name),
+        ];
+
+        for (sort, expected) in cases {
+            let forward = fetch_all_pages(&db, &mut redis_conn, &source, sort, None).await?;
+            assert_eq!(
+                forward.iter().map(|(map, _)| *map).collect::<Vec<_>>(),
+                expected,
+                "forward, sort: {sort:?}"
+            );
+
+            // Paginate backward from the last map, which isn't included.
+            let (_, last_cursor) = forward.last().expect("there should be maps");
+            let backward = fetch_all_pages(
+                &db,
+                &mut redis_conn,
+                &source,
+                sort,
+                Some(PlayerMapRankingCursor::decode_cursor(last_cursor)?),
+            )
+            .await?;
+            assert_eq!(
+                backward.iter().map(|(map, _)| *map).collect::<Vec<_>>(),
+                expected[..expected.len() - 1],
+                "backward, sort: {sort:?}"
+            );
+        }
 
         anyhow::Ok(())
     })

@@ -4256,6 +4256,7 @@ dependencies = [
  "player-map-ranking",
  "records-lib",
  "sea-orm",
+ "test-env",
  "tokio",
  "tracing",
  "tracing-subscriber",

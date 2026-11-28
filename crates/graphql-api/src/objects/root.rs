@@ -6,8 +6,8 @@ use async_graphql::{
 };
 use deadpool_redis::redis::{self, ToSingleRedisArg};
 use entity::{
-    event as event_entity, event_edition, event_edition_records, global_records,
-    map_periodic_ranking, maps, player_periodic_ranking, players, ranking_period, records,
+    event as event_entity, event_edition, event_edition_records, global_records, map_ranking_score,
+    maps, player_ranking_score, players, records,
 };
 use records_lib::{
     Database, RedisConnection, RedisPool, internal, must,
@@ -17,11 +17,13 @@ use records_lib::{
     sync,
 };
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DbConn, EntityTrait, FromQueryResult, Identity, QueryFilter as _,
-    QueryOrder as _, QuerySelect, QueryTrait, RelationTrait as _, Select, SelectModel, StreamTrait,
-    TransactionTrait,
-    prelude::Expr,
-    sea_query::{Asterisk, ExprTrait as _, Func, IntoIden, SelectStatement, ValueTuple},
+    ColumnTrait, ConnectionTrait, DbBackend, DbConn, DeriveIden, DynIden, EntityTrait,
+    FromQueryResult, Identity, Iterable as _, QueryFilter as _, QueryOrder as _, QuerySelect,
+    QueryTrait, RelationTrait as _, Select, SelectModel, StreamTrait, TransactionTrait,
+    prelude::{Expr, SeaRc},
+    sea_query::{
+        Alias, Asterisk, ExprTrait as _, Func, IntoIden, SelectStatement, SimpleExpr, ValueTuple,
+    },
 };
 
 use crate::{
@@ -49,7 +51,7 @@ use crate::{
     },
     utils::{
         connection_input::{ConnectionInput, ConnectionInputBuilder},
-        page_input::{PaginationInput, apply_cursor_input},
+        page_input::{PaginationDirection, PaginationInput, apply_cursor_input},
         pagination_result::{PaginationResult, get_paginated},
         records_filter::apply_filter,
     },
@@ -557,12 +559,15 @@ impl From<&PlayerMapRankingCursor> for ValueTuple {
 
 /// Returns the rank of each member in the player or map ranking at `key`.
 ///
+/// The members come with their score in the DB.
+///
 /// Members with equal scores share the same rank, which is the number of members with a strictly
 /// higher score, plus one. This is the same convention as the [records ranks][records_lib::ranks].
 ///
 /// Unlike the records leaderboards, the player/map rankings are only filled by the SOCC, so a
 /// member missing from Redis (or the key being absent) is reported as an error, rather than
-/// silently ranking everyone first.
+/// silently ranking everyone first. The exception is a member with a score of 0 in the DB, which
+/// may have been created after the last ranking update: it's ranked with a score of 0.
 async fn get_ranking_ranks<S, I>(
     redis_conn: &mut RedisConnection,
     key: &S,
@@ -570,7 +575,7 @@ async fn get_ranking_ranks<S, I>(
 ) -> GqlResult<Vec<i32>>
 where
     S: ToSingleRedisArg + Send + Sync,
-    I: IntoIterator<Item = u32>,
+    I: IntoIterator<Item = (u32, f64)>,
 {
     let members = members.into_iter().collect::<Vec<_>>();
     if members.is_empty() {
@@ -578,21 +583,282 @@ where
     }
 
     let mut pipe = redis::pipe();
-    for member in &members {
+    for (member, _) in &members {
         pipe.zscore(key, member);
     }
     let scores: Vec<Option<f64>> = pipe.query_async(redis_conn).await?;
 
+    let has_unranked_zero = members
+        .iter()
+        .zip(&scores)
+        .any(|((_, db_score), score)| score.is_none() && *db_score == 0.);
+    if has_unranked_zero {
+        let key_exists: bool = redis::cmd("EXISTS")
+            .arg(key)
+            .query_async(redis_conn)
+            .await?;
+        if !key_exists {
+            return Err(internal!("the player/map ranking should exist").into());
+        }
+    }
+
     let mut pipe = redis::pipe();
-    for (member, score) in members.iter().zip(scores) {
-        let score = score.ok_or_else(|| {
-            internal!("member {member} should be present in the player/map ranking")
-        })?;
+    for ((member, db_score), score) in members.iter().zip(scores) {
+        let score = match score {
+            Some(score) => score,
+            None if *db_score == 0. => 0.,
+            None => {
+                return Err(internal!(
+                    "member {member} should be present in the player/map ranking"
+                )
+                .into());
+            }
+        };
         pipe.zcount(key, format!("({score}"), "+inf");
     }
     let counts: Vec<i32> = pipe.query_async(redis_conn).await?;
 
     Ok(counts.into_iter().map(|count| count + 1).collect())
+}
+
+/// The columns shared by the tables of the current ranking scores of the players and the maps.
+#[derive(DeriveIden)]
+enum RankingScoreColumn {
+    IsGlobal,
+    Score,
+}
+
+/// Describes the tables of one kind of ranked item (players or maps).
+struct RankedItemTables {
+    /// The table of the items, like `players`.
+    items: DynIden,
+    /// The columns of the items to select.
+    columns: Vec<DynIden>,
+    /// The table of their current ranking scores, like `player_ranking_score`.
+    scores: DynIden,
+    /// The column referencing the item in the scores table, like `player_id`.
+    item_id: DynIden,
+}
+
+impl RankedItemTables {
+    fn players() -> Self {
+        Self {
+            items: players::Entity.into_iden(),
+            columns: players::Column::iter().map(IntoIden::into_iden).collect(),
+            scores: player_ranking_score::Entity.into_iden(),
+            item_id: player_ranking_score::Column::PlayerId.into_iden(),
+        }
+    }
+
+    fn maps() -> Self {
+        Self {
+            items: maps::Entity.into_iden(),
+            columns: maps::Column::iter().map(IntoIden::into_iden).collect(),
+            scores: map_ranking_score::Entity.into_iden(),
+            item_id: map_ranking_score::Column::MapId.into_iden(),
+        }
+    }
+
+    fn item_columns(&self) -> impl Iterator<Item = (DynIden, DynIden)> + '_ {
+        self.columns
+            .iter()
+            .map(|col| (self.items.clone(), col.clone()))
+    }
+
+    fn score_matches_item(&self) -> SimpleExpr {
+        Expr::col((self.scores.clone(), self.item_id.clone()))
+            .equals((self.items.clone(), Alias::new("id")))
+            .and(Expr::col((self.scores.clone(), RankingScoreColumn::IsGlobal)).eq(false))
+    }
+
+    /// The items with a non-zero score in the periodic ranking, with their score.
+    ///
+    /// When sorting by score, the rows must be read from the `(is_global, score, id)` index of
+    /// the scores table, so the scan can stop after the page instead of sorting every item.
+    /// MariaDB prefers scanning the items table followed by a filesort otherwise, so the join
+    /// order is forced on MySQL.
+    fn scored(&self, backend: DbBackend) -> SelectStatement {
+        let join_type = if backend == DbBackend::MySql {
+            sea_orm::JoinType::StraightJoin
+        } else {
+            sea_orm::JoinType::InnerJoin
+        };
+
+        SelectStatement::new()
+            .columns(self.item_columns())
+            .expr_as(
+                Expr::col((self.scores.clone(), RankingScoreColumn::Score)),
+                "score",
+            )
+            .from(self.scores.clone())
+            .join(join_type, self.items.clone(), self.score_matches_item())
+            .take()
+    }
+
+    /// The items with a score of 0 in the periodic ranking, which have no row in the scores
+    /// table.
+    fn unscored(&self) -> SelectStatement {
+        SelectStatement::new()
+            .columns(self.item_columns())
+            .expr_as(Expr::val(0f64), "score")
+            .from(self.items.clone())
+            .and_where(
+                Expr::exists(
+                    SelectStatement::new()
+                        .expr(Expr::val(1))
+                        .from(self.scores.clone())
+                        .and_where(self.score_matches_item())
+                        .take(),
+                )
+                .not(),
+            )
+            .take()
+    }
+
+    /// All the items, with their score in the periodic ranking.
+    fn all(&self) -> SelectStatement {
+        SelectStatement::new()
+            .columns(self.item_columns())
+            .expr_as(
+                Func::coalesce([
+                    Expr::col((self.scores.clone(), RankingScoreColumn::Score)),
+                    Expr::val(0f64),
+                ]),
+                "score",
+            )
+            .from(self.items.clone())
+            .join(
+                sea_orm::JoinType::LeftJoin,
+                self.scores.clone(),
+                self.score_matches_item(),
+            )
+            .take()
+    }
+}
+
+/// Whether the players/maps should be returned in ascending order of the cursor columns.
+fn is_ranking_sort_ascending(sort: Option<PlayerMapRankingSort>) -> bool {
+    match sort {
+        Some(PlayerMapRankingSort {
+            field: PlayerMapRankingSortableField::Rank,
+            order: Some(SortOrder::Descending),
+        }) => true,
+        Some(PlayerMapRankingSort {
+            field: PlayerMapRankingSortableField::Rank,
+            ..
+        })
+        | None => false,
+        Some(PlayerMapRankingSort {
+            field: PlayerMapRankingSortableField::Name,
+            order: Some(SortOrder::Descending),
+        }) => false,
+        Some(PlayerMapRankingSort {
+            field: PlayerMapRankingSortableField::Name,
+            ..
+        }) => true,
+    }
+}
+
+/// How to fetch a page of players or maps, with their score in the periodic ranking.
+struct RankedItemsPage<'a, F> {
+    tables: RankedItemTables,
+    /// The alias of the items in the query, which the filter and the cursor columns refer to.
+    alias: &'static str,
+    /// Applies the filters of the request to a query selecting the items as `alias`.
+    filter: F,
+    /// The column holding the name of the items.
+    name_column: DynIden,
+    sorts_by_name: bool,
+    ascending: bool,
+    pagination_input: &'a PaginationInput<PlayerMapRankingCursor>,
+}
+
+impl<F> RankedItemsPage<'_, F>
+where
+    F: Fn(&mut SelectStatement),
+{
+    /// Selects the items from `inner` as `alias`, and filters them.
+    fn filtered(&self, inner: SelectStatement) -> SelectStatement {
+        let mut query = SelectStatement::new()
+            .expr(Expr::col((self.alias, Asterisk)))
+            .from_subquery(inner, self.alias)
+            .take();
+        (self.filter)(&mut query);
+        query
+    }
+
+    fn paginated<M>(&self, query: SelectStatement) -> CursorQueryBuilder<SelectModel<M>>
+    where
+        M: FromQueryResult,
+    {
+        let order_columns = if self.sorts_by_name {
+            Identity::Binary(
+                SeaRc::clone(&self.name_column),
+                Alias::new("id").into_iden(),
+            )
+        } else {
+            Identity::Binary("score".into_iden(), Alias::new("id").into_iden())
+        };
+        let mut query =
+            CursorQueryBuilder::<SelectModel<M>>::new(query, self.alias.into_iden(), order_columns);
+        apply_cursor_input(&mut query, self.pagination_input);
+        if self.ascending {
+            query.asc();
+        } else {
+            query.desc();
+        }
+        query
+    }
+
+    /// One page of `inner`, as a subquery to combine with another page.
+    fn page_of<M>(&self, inner: SelectStatement, alias: &'static str) -> SelectStatement
+    where
+        M: FromQueryResult,
+    {
+        // `get_paginated` fetches one more row to know if there's another page.
+        let limit = self.pagination_input.limit as u64 + 1;
+        let mut query = self.paginated::<M>(self.filtered(inner));
+        match self.pagination_input.dir {
+            PaginationDirection::After { .. } => query.first(limit),
+            PaginationDirection::Before { .. } => query.last(limit),
+        };
+        SelectStatement::new()
+            .column(Asterisk)
+            .from_subquery(query.into_statement(), alias)
+            .take()
+    }
+
+    async fn fetch<C, M, T>(self, conn: &C) -> GqlResult<(connection::Connection<ID, T>, Vec<M>)>
+    where
+        C: ConnectionTrait,
+        M: FromQueryResult + Send + Sync,
+        T: async_graphql::OutputType,
+    {
+        let query = if self.sorts_by_name {
+            self.paginated::<M>(self.filtered(self.tables.all()))
+        } else {
+            // The items with a score of 0 aren't stored in the scores table, and rank after all
+            // the others. So the page is taken out of a page of the scored items, followed by
+            // a page of the other ones, which are both cheap to read in order.
+            let pages = self
+                .page_of::<M>(self.tables.scored(conn.get_database_backend()), "scored")
+                .union(
+                    sea_orm::sea_query::UnionType::All,
+                    self.page_of::<M>(self.tables.unscored(), "unscored"),
+                )
+                .take();
+            self.paginated::<M>(
+                SelectStatement::new()
+                    .expr(Expr::col((self.alias, Asterisk)))
+                    .from_subquery(pages, self.alias)
+                    .take(),
+            )
+        };
+
+        let PaginationResult { connection, iter } =
+            get_paginated(conn, query, self.pagination_input).await?;
+        Ok((connection, iter.collect()))
+    }
 }
 
 pub(crate) type PlayersConnectionInput<S = PlayerRanking> =
@@ -632,107 +898,48 @@ where
         },
     };
 
-    let mut query = players::Entity::find()
-        .column_as(player_periodic_ranking::Column::Score, "score")
-        .inner_join(player_periodic_ranking::Entity);
-    QuerySelect::query(&mut query)
-        .join_as(
-            sea_orm::JoinType::InnerJoin,
-            ranking_period::Entity,
-            "score_period",
-            player_periodic_ranking::Relation::RankingPeriod
-                .def()
-                .rev()
-                .from_alias("score_period"),
-        )
-        .join_as(
-            sea_orm::JoinType::LeftJoin,
-            ranking_period::Entity,
-            "newest_period",
-            Expr::col(("newest_period", ranking_period::Column::PeriodDate))
-                .gt(Expr::col((
-                    "score_period",
-                    ranking_period::Column::PeriodDate,
-                )))
-                .and(Expr::col(("newest_period", ranking_period::Column::IsGlobal)).eq(false)),
-        )
-        .and_where(Expr::col(("score_period", ranking_period::Column::IsGlobal)).eq(false))
-        .and_where(Expr::col(("newest_period", ranking_period::Column::PeriodId)).is_null());
-    let query = SelectStatement::new()
-        .expr(Expr::col(("player", Asterisk)))
-        .from_subquery(QuerySelect::query(&mut query).take(), "player")
-        .apply_if(input.filter, |query, filter| {
-            query
-                .apply_if(filter.player_login, |query, login| {
-                    query.and_where(
-                        login.to_condition(Expr::col(("player", players::Column::Login))),
-                    );
-                })
-                .apply_if(filter.player_name, |query, name| {
-                    query.and_where(
-                        name.to_condition(Expr::col(("player", players::Column::UnstyledName))),
-                    );
-                });
-        })
-        .take();
-
-    let mut query = match (
-        pagination_input.get_cursor(),
-        input.sort.as_ref().map(|s| s.field),
-    ) {
-        (Some(PlayerMapRankingCursor::Name(_)), _)
-        | (None, Some(PlayerMapRankingSortableField::Name)) => {
-            CursorQueryBuilder::<SelectModel<players::Model>>::new(
-                query,
-                "player".into_iden(),
-                Identity::Binary(
-                    players::Column::UnstyledName.into_iden(),
-                    players::Column::Id.into_iden(),
-                ),
-            )
-        }
-        _ => CursorQueryBuilder::new(
-            query,
-            "player".into_iden(),
-            Identity::Binary("score".into_iden(), players::Column::Id.into_iden()),
+    let sorts_by_name = matches!(
+        (
+            pagination_input.get_cursor(),
+            input.sort.as_ref().map(|s| s.field),
         ),
+        (Some(PlayerMapRankingCursor::Name(_)), _)
+            | (None, Some(PlayerMapRankingSortableField::Name))
+    );
+
+    let filter = input.filter;
+    let (mut connection, players) = RankedItemsPage {
+        tables: RankedItemTables::players(),
+        alias: "player",
+        filter: |query: &mut SelectStatement| {
+            let Some(filter) = &filter else {
+                return;
+            };
+            if let Some(login) = &filter.player_login {
+                query.and_where(login.to_condition(Expr::col(("player", players::Column::Login))));
+            }
+            if let Some(name) = &filter.player_name {
+                query.and_where(
+                    name.to_condition(Expr::col(("player", players::Column::UnstyledName))),
+                );
+            }
+        },
+        name_column: players::Column::UnstyledName.into_iden(),
+        sorts_by_name,
+        ascending: is_ranking_sort_ascending(input.sort),
+        pagination_input: &pagination_input,
     }
-    .into_model::<PlayerWithScoreRow>();
-
-    apply_cursor_input(&mut query, &pagination_input);
-
-    match input.sort {
-        Some(PlayerMapRankingSort {
-            field: PlayerMapRankingSortableField::Rank,
-            order: Some(SortOrder::Descending),
-        }) => query.asc(),
-        Some(PlayerMapRankingSort {
-            field: PlayerMapRankingSortableField::Rank,
-            ..
-        })
-        | None => query.desc(),
-        Some(PlayerMapRankingSort {
-            field: PlayerMapRankingSortableField::Name,
-            order: Some(SortOrder::Descending),
-        }) => query.desc(),
-        Some(PlayerMapRankingSort {
-            field: PlayerMapRankingSortableField::Name,
-            ..
-        }) => query.asc(),
-    };
-
-    let PaginationResult {
-        mut connection,
-        iter: players,
-    } = get_paginated(conn, query, &pagination_input).await?;
+    .fetch::<_, PlayerWithScoreRow, PlayerWithScore>(conn)
+    .await?;
 
     connection.edges.reserve(players.len());
 
-    let players = players.collect::<Vec<_>>();
     let ranks = get_ranking_ranks(
         redis_conn,
         &input.source,
-        players.iter().map(|player| player.player.id),
+        players
+            .iter()
+            .map(|player| (player.player.id, player.score)),
     )
     .await?;
 
@@ -787,124 +994,64 @@ where
         },
     };
 
-    let mut query = maps::Entity::find()
-        .column_as(map_periodic_ranking::Column::Score, "score")
-        .inner_join(map_periodic_ranking::Entity);
-    QuerySelect::query(&mut query)
-        .join_as(
-            sea_orm::JoinType::InnerJoin,
-            ranking_period::Entity,
-            "score_period",
-            map_periodic_ranking::Relation::RankingPeriod
-                .def()
-                .rev()
-                .from_alias("score_period"),
-        )
-        .join_as(
-            sea_orm::JoinType::LeftJoin,
-            ranking_period::Entity,
-            "newest_period",
-            Expr::col(("newest_period", ranking_period::Column::PeriodDate))
-                .gt(Expr::col((
-                    "score_period",
-                    ranking_period::Column::PeriodDate,
-                )))
-                .and(Expr::col(("newest_period", ranking_period::Column::IsGlobal)).eq(false)),
-        )
-        .and_where(Expr::col(("score_period", ranking_period::Column::IsGlobal)).eq(false))
-        .and_where(Expr::col(("newest_period", ranking_period::Column::PeriodDate)).is_null());
-    let query = SelectStatement::new()
-        .expr(Expr::col(("map", Asterisk)))
-        .from_subquery(QuerySelect::query(&mut query).take(), "map")
-        .apply_if(input.filter, |query, filter| {
-            query
-                .apply_if(filter.author, |query, filter| {
-                    query
-                        .join_as(
-                            sea_orm::JoinType::InnerJoin,
-                            players::Entity,
-                            "author",
-                            Expr::col(("author", players::Column::Id))
-                                .eq(Expr::col(("map", maps::Column::PlayerId))),
-                        )
-                        .apply_if(filter.player_login, |query, login| {
-                            query.and_where(
-                                login.to_condition(Expr::col(("author", players::Column::Login))),
-                            );
-                        })
-                        .apply_if(filter.player_name, |query, name| {
-                            query.and_where(name.to_condition(Expr::col((
-                                "author",
-                                players::Column::UnstyledName,
-                            ))));
-                        });
-                })
-                .apply_if(filter.map_uid, |query, uid| {
-                    query.and_where(uid.to_condition(Expr::col(("map", maps::Column::GameId))));
-                })
-                .apply_if(filter.map_name, |query, name| {
-                    query.and_where(
-                        name.to_condition(Expr::col(("map", maps::Column::UnstyledName))),
-                    );
-                });
-        })
-        .take();
-
-    let mut query = match (
+    let sorts_by_name = matches!(
         pagination_input.get_cursor(),
+        Some(PlayerMapRankingCursor::Name(_))
+    ) || matches!(
         input.sort.as_ref().map(|s| s.field),
-    ) {
-        (Some(PlayerMapRankingCursor::Name(_)), _)
-        | (_, Some(PlayerMapRankingSortableField::Name)) => {
-            CursorQueryBuilder::<SelectModel<maps::Model>>::new(
-                query,
-                "map".into_iden(),
-                Identity::Binary(
-                    maps::Column::UnstyledName.into_iden(),
-                    maps::Column::Id.into_iden(),
-                ),
-            )
-        }
-        _ => CursorQueryBuilder::new(
-            query,
-            "map".into_iden(),
-            Identity::Binary("score".into_iden(), maps::Column::Id.into_iden()),
-        ),
+        Some(PlayerMapRankingSortableField::Name)
+    );
+
+    let filter = input.filter;
+    let (mut connection, maps) = RankedItemsPage {
+        tables: RankedItemTables::maps(),
+        alias: "map",
+        filter: |query: &mut SelectStatement| {
+            let Some(filter) = &filter else {
+                return;
+            };
+            if let Some(author) = &filter.author {
+                query.join_as(
+                    sea_orm::JoinType::InnerJoin,
+                    players::Entity,
+                    "author",
+                    Expr::col(("author", players::Column::Id))
+                        .eq(Expr::col(("map", maps::Column::PlayerId))),
+                );
+                if let Some(login) = &author.player_login {
+                    query.and_where(
+                        login.to_condition(Expr::col(("author", players::Column::Login))),
+                    );
+                }
+                if let Some(name) = &author.player_name {
+                    query.and_where(
+                        name.to_condition(Expr::col(("author", players::Column::UnstyledName))),
+                    );
+                }
+            }
+            if let Some(uid) = &filter.map_uid {
+                query.and_where(uid.to_condition(Expr::col(("map", maps::Column::GameId))));
+            }
+            if let Some(name) = &filter.map_name {
+                query.and_where(name.to_condition(Expr::col(("map", maps::Column::UnstyledName))));
+            }
+        },
+        name_column: maps::Column::UnstyledName.into_iden(),
+        sorts_by_name,
+        ascending: is_ranking_sort_ascending(input.sort),
+        pagination_input: &pagination_input,
     }
-    .into_model::<MapWithScoreRow>();
-
-    apply_cursor_input(&mut query, &pagination_input);
-
-    match input.sort {
-        Some(PlayerMapRankingSort {
-            field: PlayerMapRankingSortableField::Rank,
-            order: Some(SortOrder::Descending),
-        }) => query.asc(),
-        Some(PlayerMapRankingSort {
-            field: PlayerMapRankingSortableField::Rank,
-            ..
-        })
-        | None => query.desc(),
-        Some(PlayerMapRankingSort {
-            field: PlayerMapRankingSortableField::Name,
-            order: Some(SortOrder::Descending),
-        }) => query.desc(),
-        Some(PlayerMapRankingSort {
-            field: PlayerMapRankingSortableField::Name,
-            ..
-        }) => query.asc(),
-    };
-
-    let PaginationResult {
-        mut connection,
-        iter: maps,
-    } = get_paginated(conn, query, &pagination_input).await?;
+    .fetch::<_, MapWithScoreRow, MapWithScore>(conn)
+    .await?;
 
     connection.edges.reserve(maps.len());
 
-    let maps = maps.collect::<Vec<_>>();
-    let ranks =
-        get_ranking_ranks(redis_conn, &input.source, maps.iter().map(|map| map.map.id)).await?;
+    let ranks = get_ranking_ranks(
+        redis_conn,
+        &input.source,
+        maps.iter().map(|map| (map.map.id, map.score)),
+    )
+    .await?;
 
     for (map, rank) in maps.into_iter().zip(ranks) {
         connection.edges.push(connection::Edge::new(

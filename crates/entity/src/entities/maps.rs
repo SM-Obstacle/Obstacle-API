@@ -98,14 +98,14 @@ impl Related<super::players::Entity> for Entity {
 
 impl ActiveModelBehavior for ActiveModel {}
 
-impl Related<super::map_periodic_ranking::Entity> for Entity {
+impl Related<super::map_ranking_score::Entity> for Entity {
     fn to() -> RelationDef {
-        super::map_periodic_ranking::Relation::Maps.def().rev()
+        super::map_ranking_score::Relation::Maps.def().rev()
     }
 }
 
-impl Related<super::ranking_period::Entity> for Entity {
+impl Related<super::map_ranking_score_history::Entity> for Entity {
     fn to() -> RelationDef {
-        super::map_periodic_ranking::Relation::RankingPeriod.def()
+        super::map_ranking_score_history::Relation::Maps.def().rev()
     }
 }

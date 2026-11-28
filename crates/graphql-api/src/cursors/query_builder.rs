@@ -238,6 +238,23 @@ impl<S> CursorQueryBuilder<S> {
     }
 }
 
+impl<S> CursorQueryBuilder<S> {
+    fn apply_pagination(&mut self) {
+        self.apply_limit();
+        self.apply_order_by();
+        self.apply_filters();
+    }
+
+    /// Returns the paginated query, without running it.
+    ///
+    /// When paginating backward (with [`last`](Self::last)), the rows of the query come in
+    /// reverse order, so this is meant for using the page as a subquery that gets ordered again.
+    pub fn into_statement(mut self) -> SelectStatement {
+        self.apply_pagination();
+        self.query
+    }
+}
+
 impl<S> CursorQueryBuilder<S>
 where
     S: SelectorTrait,
@@ -247,9 +264,7 @@ where
     where
         C: ConnectionTrait,
     {
-        self.apply_limit();
-        self.apply_order_by();
-        self.apply_filters();
+        self.apply_pagination();
 
         let rows = db.query_all(&self.query).await?;
         let mut buffer = Vec::with_capacity(rows.len());
