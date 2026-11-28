@@ -1,12 +1,12 @@
 use std::collections::HashMap;
 
 use async_graphql::dataloader::Loader;
-use entity::map_periodic_ranking;
+use entity::map_ranking_score;
 use sea_orm::{
     ColumnTrait, DbConn, EntityTrait as _, ExprTrait as _, QueryFilter as _, QuerySelect,
 };
 
-use crate::{error::ApiGqlError, utils::get_last_period_id};
+use crate::error::ApiGqlError;
 
 pub struct MapScoreLoader(pub DbConn);
 
@@ -15,20 +15,17 @@ impl Loader<u32> for MapScoreLoader {
     type Error = ApiGqlError;
 
     async fn load(&self, keys: &[u32]) -> Result<HashMap<u32, Self::Value>, Self::Error> {
-        let Some(last_period_id) = get_last_period_id(&self.0).await else {
-            return Ok(Default::default());
-        };
-
-        let hashmap = map_periodic_ranking::Entity::find()
+        // A map without a row has a score of 0, so it's left out of the returned map.
+        let hashmap = map_ranking_score::Entity::find()
             .select_only()
             .columns([
-                map_periodic_ranking::Column::MapId,
-                map_periodic_ranking::Column::Score,
+                map_ranking_score::Column::MapId,
+                map_ranking_score::Column::Score,
             ])
             .filter(
-                map_periodic_ranking::Column::MapId
+                map_ranking_score::Column::MapId
                     .is_in(keys.iter().copied())
-                    .and(map_periodic_ranking::Column::PeriodId.eq(last_period_id)),
+                    .and(map_ranking_score::Column::IsGlobal.eq(false)),
             )
             .into_tuple()
             .all(&self.0)

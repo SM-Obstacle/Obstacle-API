@@ -1,7 +1,6 @@
 use async_graphql::connection::CursorType;
-use chrono::TimeZone as _;
 use deadpool_redis::redis::{self, ToSingleRedisArg};
-use entity::{player_periodic_ranking, players, ranking_period};
+use entity::{player_ranking_score, players};
 use mkenv::Layer as _;
 use rand::RngExt;
 use records_lib::RedisConnection;
@@ -92,50 +91,16 @@ async fn default_page() -> anyhow::Result<()> {
         ..Default::default()
     });
 
-    let periods = [
-        ranking_period::ActiveModel {
-            period_id: Set(1),
-            period_date: Set(chrono::Utc
-                .with_ymd_and_hms(2025, 8, 17, 00, 00, 00)
-                .unwrap()
-                .naive_utc()),
-            is_global: Set(false),
-        },
-        ranking_period::ActiveModel {
-            period_id: Set(2),
-            period_date: Set(chrono::Utc
-                .with_ymd_and_hms(2026, 8, 17, 00, 00, 00)
-                .unwrap()
-                .naive_utc()),
-            is_global: Set(false),
-        },
-        // A newer global period, which must be ignored
-        ranking_period::ActiveModel {
-            period_id: Set(3),
-            period_date: Set(chrono::Utc
-                .with_ymd_and_hms(2026, 9, 17, 00, 00, 00)
-                .unwrap()
-                .naive_utc()),
-            is_global: Set(true),
-        },
-    ];
-
     let player_scores = (0..player_amount)
-        .map(|i| player_periodic_ranking::ActiveModel {
-            period_id: Set(1),
+        .map(|i| player_ranking_score::ActiveModel {
+            is_global: Set(false),
             player_id: Set((i + 1) as _),
-            score: Set(f64::MAX),
+            score: Set((player_amount - i) as _),
         })
+        // The global scores, which must be ignored
         .chain(
-            (0..player_amount).map(|i| player_periodic_ranking::ActiveModel {
-                period_id: Set(2),
-                player_id: Set((i + 1) as _),
-                score: Set((player_amount - i) as _),
-            }),
-        )
-        .chain(
-            (0..player_amount).map(|i| player_periodic_ranking::ActiveModel {
-                period_id: Set(3),
+            (0..player_amount).map(|i| player_ranking_score::ActiveModel {
+                is_global: Set(true),
                 player_id: Set((i + 1) as _),
                 score: Set(f64::MAX),
             }),
@@ -147,10 +112,7 @@ async fn default_page() -> anyhow::Result<()> {
         players::Entity::insert_many(players)
             .exec(&db.sql_conn)
             .await?;
-        ranking_period::Entity::insert_many(periods)
-            .exec(&db.sql_conn)
-            .await?;
-        player_periodic_ranking::Entity::insert_many(player_scores)
+        player_ranking_score::Entity::insert_many(player_scores)
             .exec(&db.sql_conn)
             .await?;
 
@@ -248,34 +210,15 @@ async fn test_first_x_after_y(
         ..Default::default()
     });
 
-    let periods = [
-        ranking_period::ActiveModel {
-            period_id: Set(1),
-            period_date: Set(chrono::Utc
-                .with_ymd_and_hms(2025, 8, 17, 00, 00, 00)
-                .unwrap()
-                .naive_utc()),
-            is_global: Set(false),
-        },
-        ranking_period::ActiveModel {
-            period_id: Set(2),
-            period_date: Set(chrono::Utc
-                .with_ymd_and_hms(2026, 8, 17, 00, 00, 00)
-                .unwrap()
-                .naive_utc()),
-            is_global: Set(false),
-        },
-    ];
-
     let player_scores = (0..params.player_amount)
-        .map(|i| player_periodic_ranking::ActiveModel {
-            period_id: Set(1),
+        .map(|i| player_ranking_score::ActiveModel {
+            is_global: Set(true),
             player_id: Set((i + 1) as _),
             score: Set(f64::MAX),
         })
         .chain(
-            (0..params.player_amount).map(|i| player_periodic_ranking::ActiveModel {
-                period_id: Set(2),
+            (0..params.player_amount).map(|i| player_ranking_score::ActiveModel {
+                is_global: Set(false),
                 player_id: Set((i + 1) as _),
                 score: Set((params.player_amount - i) as _),
             }),
@@ -287,10 +230,7 @@ async fn test_first_x_after_y(
         players::Entity::insert_many(players)
             .exec(&db.sql_conn)
             .await?;
-        ranking_period::Entity::insert_many(periods)
-            .exec(&db.sql_conn)
-            .await?;
-        player_periodic_ranking::Entity::insert_many(player_scores)
+        player_ranking_score::Entity::insert_many(player_scores)
             .exec(&db.sql_conn)
             .await?;
 
@@ -397,34 +337,15 @@ async fn test_last_x_before_y(
         ..Default::default()
     });
 
-    let periods = [
-        ranking_period::ActiveModel {
-            period_id: Set(1),
-            period_date: Set(chrono::Utc
-                .with_ymd_and_hms(2025, 8, 17, 00, 00, 00)
-                .unwrap()
-                .naive_utc()),
-            is_global: Set(false),
-        },
-        ranking_period::ActiveModel {
-            period_id: Set(2),
-            period_date: Set(chrono::Utc
-                .with_ymd_and_hms(2026, 8, 17, 00, 00, 00)
-                .unwrap()
-                .naive_utc()),
-            is_global: Set(false),
-        },
-    ];
-
     let player_scores = (0..params.player_amount)
-        .map(|i| player_periodic_ranking::ActiveModel {
-            period_id: Set(1),
+        .map(|i| player_ranking_score::ActiveModel {
+            is_global: Set(true),
             player_id: Set((i + 1) as _),
             score: Set(f64::MAX),
         })
         .chain(
-            (0..params.player_amount).map(|i| player_periodic_ranking::ActiveModel {
-                period_id: Set(2),
+            (0..params.player_amount).map(|i| player_ranking_score::ActiveModel {
+                is_global: Set(false),
                 player_id: Set((i + 1) as _),
                 score: Set((params.player_amount - i) as _),
             }),
@@ -436,10 +357,7 @@ async fn test_last_x_before_y(
         players::Entity::insert_many(players)
             .exec(&db.sql_conn)
             .await?;
-        ranking_period::Entity::insert_many(periods)
-            .exec(&db.sql_conn)
-            .await?;
-        player_periodic_ranking::Entity::insert_many(player_scores)
+        player_ranking_score::Entity::insert_many(player_scores)
             .exec(&db.sql_conn)
             .await?;
 
@@ -673,21 +591,12 @@ async fn equal_scores_share_rank() -> anyhow::Result<()> {
         ..Default::default()
     });
 
-    let period = ranking_period::ActiveModel {
-        period_id: Set(1),
-        period_date: Set(chrono::Utc
-            .with_ymd_and_hms(2026, 8, 17, 00, 00, 00)
-            .unwrap()
-            .naive_utc()),
-        is_global: Set(false),
-    };
-
     let player_scores =
         scores
             .iter()
             .enumerate()
-            .map(|(i, score)| player_periodic_ranking::ActiveModel {
-                period_id: Set(1),
+            .map(|(i, score)| player_ranking_score::ActiveModel {
+                is_global: Set(false),
                 player_id: Set((i + 1) as _),
                 score: Set(*score),
             });
@@ -698,10 +607,7 @@ async fn equal_scores_share_rank() -> anyhow::Result<()> {
         players::Entity::insert_many(players)
             .exec(&db.sql_conn)
             .await?;
-        ranking_period::Entity::insert(period)
-            .exec(&db.sql_conn)
-            .await?;
-        player_periodic_ranking::Entity::insert_many(player_scores)
+        player_ranking_score::Entity::insert_many(player_scores)
             .exec(&db.sql_conn)
             .await?;
 

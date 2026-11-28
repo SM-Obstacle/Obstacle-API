@@ -3,8 +3,10 @@ use std::{collections::HashMap, time::Duration};
 use anyhow::Context as _;
 use chrono::{DateTime, Utc};
 use deadpool_redis::redis;
-use entity::{map_periodic_ranking, maps, player_periodic_ranking, players, ranking_period};
-use futures::future::try_join_all;
+use entity::{
+    map_ranking_score, map_ranking_score_history, player_ranking_score,
+    player_ranking_score_history, ranking_period,
+};
 use player_map_ranking::compute_scores;
 use records_lib::{
     Database, RedisPool,
@@ -13,160 +15,163 @@ use records_lib::{
 };
 use sea_orm::{
     ActiveValue::Set,
-    ColumnTrait as _, ConnectionTrait, DbErr, DeriveIden, EntityName, EntityTrait,
-    QueryFilter as _, QueryOrder as _, QuerySelect as _, TransactionTrait,
-    sea_query::{ColumnDef, ForeignKey, Index, IntoIden, IntoTableRef, Query, SimpleExpr, Table},
+    ColumnTrait as _, ConnectionTrait, DbErr, DeriveIden, DynIden, EntityTrait, QueryFilter as _,
+    TransactionTrait,
+    sea_query::{Expr, ExprTrait as _, IntoIden, OnConflict, Query},
 };
 use tokio::time;
 
-trait TempTable {
-    fn table() -> impl IntoTableRef;
-    fn ref_table() -> impl IntoTableRef;
-    fn id() -> impl IntoIden;
-    fn ref_id() -> impl IntoIden;
-    fn score() -> impl IntoIden;
-}
-
-#[derive(DeriveIden)]
-enum PlayerScoreTemp {
-    Table,
-    PlayerId,
-    Score,
-}
-
-#[derive(DeriveIden)]
-enum MapScoreTemp {
-    Table,
-    MapId,
-    Score,
-}
-
-struct TempPlayerScores;
-struct TempMapScores;
-
-impl TempTable for TempPlayerScores {
-    fn table() -> impl IntoTableRef {
-        PlayerScoreTemp::Table
-    }
-
-    fn ref_table() -> impl IntoTableRef {
-        players::Entity.table_ref()
-    }
-
-    fn id() -> impl IntoIden {
-        PlayerScoreTemp::PlayerId
-    }
-
-    fn ref_id() -> impl IntoIden {
-        players::Column::Id
-    }
-
-    fn score() -> impl IntoIden {
-        PlayerScoreTemp::Score
-    }
-}
-
-impl TempTable for TempMapScores {
-    fn table() -> impl IntoTableRef {
-        MapScoreTemp::Table
-    }
-
-    fn ref_table() -> impl IntoTableRef {
-        maps::Entity.table_ref()
-    }
-
-    fn id() -> impl IntoIden {
-        MapScoreTemp::MapId
-    }
-
-    fn ref_id() -> impl IntoIden {
-        maps::Column::Id
-    }
-
-    fn score() -> impl IntoIden {
-        MapScoreTemp::Score
-    }
-}
-
-async fn with_temp_table<T, O, E, F, C>(conn: &C, _temp_table: T, f: F) -> Result<O, E>
-where
-    F: AsyncFnOnce() -> Result<O, E>,
-    C: ConnectionTrait,
-    E: From<DbErr>,
-    T: TempTable,
-{
-    let create_stmt = conn.get_database_backend().build(
-        Table::create()
-            .table(T::table())
-            .col(ColumnDef::new(T::id()).unsigned().not_null())
-            .col(ColumnDef::new(T::score()).double().not_null())
-            .foreign_key(
-                ForeignKey::create()
-                    .from(T::table(), T::id())
-                    .to(T::ref_table(), T::ref_id())
-                    .on_delete(sea_orm::sea_query::ForeignKeyAction::Cascade),
-            )
-            .primary_key(Index::create().col(T::id())),
-    );
-    let drop_stmt = conn
-        .get_database_backend()
-        .build(Table::drop().table(T::table()));
-
-    conn.execute_raw(create_stmt).await?;
-
-    let ret = f().await;
-
-    conn.execute_raw(drop_stmt).await?;
-
-    ret
-}
-
 const CHUNK_SIZE: usize = 1000;
 
-/// Returns the scores of the players and maps of the last global ranking period, if any.
+/// The columns shared by the ranking score tables of the players and the maps.
+#[derive(DeriveIden)]
+enum ScoreColumn {
+    IsGlobal,
+    PeriodId,
+    Score,
+}
+
+/// The tables holding the ranking scores of one kind of item (players or maps).
+struct ScoreTables {
+    /// The latest score of each item, like `player_ranking_score`.
+    current: DynIden,
+    /// The scores that changed at each period, like `player_ranking_score_history`.
+    history: DynIden,
+    /// The column referencing the item in both tables, like `player_id`.
+    id: DynIden,
+}
+
+fn player_tables() -> ScoreTables {
+    ScoreTables {
+        current: player_ranking_score::Entity.into_iden(),
+        history: player_ranking_score_history::Entity.into_iden(),
+        id: player_ranking_score::Column::PlayerId.into_iden(),
+    }
+}
+
+fn map_tables() -> ScoreTables {
+    ScoreTables {
+        current: map_ranking_score::Entity.into_iden(),
+        history: map_ranking_score_history::Entity.into_iden(),
+        id: map_ranking_score::Column::MapId.into_iden(),
+    }
+}
+
+/// Returns the current scores of the items, for the global ranking or the periodic one.
+///
+/// The items with a score of 0 aren't stored, so they're absent from the returned map.
+async fn get_current_scores<C: ConnectionTrait>(
+    conn: &C,
+    tables: &ScoreTables,
+    is_global: bool,
+) -> Result<HashMap<u32, f64>, DbErr> {
+    let stmt = Query::select()
+        .column(tables.id.clone())
+        .column(ScoreColumn::Score)
+        .from(tables.current.clone())
+        .and_where(Expr::col(ScoreColumn::IsGlobal).eq(is_global))
+        .take();
+
+    conn.query_all(&stmt)
+        .await?
+        .into_iter()
+        .map(|row| Ok((row.try_get_by_index(0)?, row.try_get_by_index(1)?)))
+        .collect()
+}
+
+/// Saves the new scores of the items, for the global ranking or the periodic one.
+///
+/// Only the scores that changed are written: they're added to the history at the given period,
+/// and the current scores are updated. The scores of 0 are removed from the current scores, and
+/// the items missing from `scores` are considered to have a score of 0.
+///
+/// Returns the amount of scores that changed.
+async fn save_scores<C: ConnectionTrait>(
+    conn: &C,
+    tables: &ScoreTables,
+    period_id: i32,
+    is_global: bool,
+    scores: impl IntoIterator<Item = (u32, f64)>,
+) -> Result<usize, DbErr> {
+    let mut current_scores = get_current_scores(conn, tables, is_global).await?;
+
+    let mut changes = scores
+        .into_iter()
+        .collect::<HashMap<_, _>>()
+        .into_iter()
+        .filter(|(id, score)| current_scores.remove(id).unwrap_or(0.) != *score)
+        .collect::<Vec<_>>();
+    // The items left weren't given a score this time, so they drop to 0.
+    changes.extend(current_scores.into_keys().map(|id| (id, 0.)));
+    changes.sort_unstable_by_key(|(id, _)| *id);
+
+    for chunk in changes.chunks(CHUNK_SIZE) {
+        let mut stmt = Query::insert()
+            .into_table(tables.history.clone())
+            .columns([
+                ScoreColumn::PeriodId.into_iden(),
+                tables.id.clone(),
+                ScoreColumn::Score.into_iden(),
+            ])
+            .take();
+        for (id, score) in chunk {
+            stmt.values_panic([period_id.into(), (*id).into(), (*score).into()]);
+        }
+        conn.execute(&stmt).await?;
+    }
+
+    let (dropped, updated): (Vec<_>, Vec<_>) =
+        changes.iter().copied().partition(|(_, score)| *score == 0.);
+
+    for chunk in updated.chunks(CHUNK_SIZE) {
+        let mut stmt = Query::insert()
+            .into_table(tables.current.clone())
+            .columns([
+                ScoreColumn::IsGlobal.into_iden(),
+                tables.id.clone(),
+                ScoreColumn::Score.into_iden(),
+            ])
+            .on_conflict(
+                OnConflict::columns([ScoreColumn::IsGlobal.into_iden(), tables.id.clone()])
+                    .update_column(ScoreColumn::Score)
+                    .to_owned(),
+            )
+            .take();
+        for (id, score) in chunk {
+            stmt.values_panic([is_global.into(), (*id).into(), (*score).into()]);
+        }
+        conn.execute(&stmt).await?;
+    }
+
+    for chunk in dropped.chunks(CHUNK_SIZE) {
+        let stmt = Query::delete()
+            .from_table(tables.current.clone())
+            .and_where(Expr::col(ScoreColumn::IsGlobal).eq(is_global))
+            .and_where(Expr::col(tables.id.clone()).is_in(chunk.iter().map(|(id, _)| *id)))
+            .take();
+        conn.execute(&stmt).await?;
+    }
+
+    Ok(changes.len())
+}
+
+/// Returns the scores of the players and maps of the last global ranking, if any.
 async fn get_last_global_scores<C: ConnectionTrait>(
     conn: &C,
 ) -> Result<Option<(HashMap<u32, f64>, HashMap<u32, f64>)>, DbErr> {
-    let Some(period_id) = ranking_period::Entity::find()
-        .select_only()
-        .column(ranking_period::Column::PeriodId)
+    let has_global_period = ranking_period::Entity::find()
         .filter(ranking_period::Column::IsGlobal.eq(true))
-        .order_by_desc(ranking_period::Column::PeriodDate)
-        .limit(1)
-        .into_tuple::<i32>()
         .one(conn)
         .await?
-    else {
+        .is_some();
+    if !has_global_period {
         return Ok(None);
-    };
+    }
 
-    let player_scores = player_periodic_ranking::Entity::find()
-        .select_only()
-        .columns([
-            player_periodic_ranking::Column::PlayerId,
-            player_periodic_ranking::Column::Score,
-        ])
-        .filter(player_periodic_ranking::Column::PeriodId.eq(period_id))
-        .into_tuple::<(u32, f64)>()
-        .all(conn)
-        .await?
-        .into_iter()
-        .collect();
-
-    let map_scores = map_periodic_ranking::Entity::find()
-        .select_only()
-        .columns([
-            map_periodic_ranking::Column::MapId,
-            map_periodic_ranking::Column::Score,
-        ])
-        .filter(map_periodic_ranking::Column::PeriodId.eq(period_id))
-        .into_tuple::<(u32, f64)>()
-        .all(conn)
-        .await?
-        .into_iter()
-        .collect();
-
-    Ok(Some((player_scores, map_scores)))
+    Ok(Some((
+        get_current_scores(conn, &player_tables(), true).await?,
+        get_current_scores(conn, &map_tables(), true).await?,
+    )))
 }
 
 /// Combines the scores of a periodic ranking with the global scores, in tiers.
@@ -254,37 +259,7 @@ async fn do_update<C: ConnectionTrait + TransactionTrait>(
         Some(pipe)
     };
 
-    let player_updates = player_scores.chunks(CHUNK_SIZE).map(|chunk| {
-        conn.get_database_backend().build(
-            &*chunk.iter().fold(
-                Query::insert()
-                    .into_table(PlayerScoreTemp::Table)
-                    .columns([PlayerScoreTemp::PlayerId, PlayerScoreTemp::Score]),
-                |insert_stmt, (player, score)| {
-                    insert_stmt
-                        .values([SimpleExpr::from(player.inner.id), SimpleExpr::from(*score)])
-                        .expect("columns should match here")
-                },
-            ),
-        )
-    });
-
-    let map_updates = map_scores.chunks(CHUNK_SIZE).map(|chunk| {
-        conn.get_database_backend().build(
-            &*chunk.iter().fold(
-                Query::insert()
-                    .into_table(MapScoreTemp::Table)
-                    .columns([MapScoreTemp::MapId, MapScoreTemp::Score]),
-                |insert_stmt, (map, score)| {
-                    insert_stmt
-                        .values([SimpleExpr::from(map.inner.id), SimpleExpr::from(*score)])
-                        .expect("columns should match here")
-                },
-            ),
-        )
-    });
-
-    let res: Result<_, DbErr> = sync::transaction(conn, async |txn| {
+    let (player_changes, map_changes) = sync::transaction(conn, async |txn| {
         let new_period = ranking_period::ActiveModel {
             period_date: Set(chrono::Utc::now().naive_utc()),
             is_global: Set(is_global),
@@ -295,64 +270,30 @@ async fn do_update<C: ConnectionTrait + TransactionTrait>(
             .await?
             .last_insert_id;
 
-        with_temp_table(txn, TempPlayerScores, async || {
-            try_join_all(player_updates.map(|stmt| txn.execute_raw(stmt))).await?;
-
-            txn.execute_raw(
-                txn.get_database_backend().build(
-                    Query::insert()
-                        .into_table(player_periodic_ranking::Entity.table_ref())
-                        .columns([
-                            player_periodic_ranking::Column::PeriodId,
-                            player_periodic_ranking::Column::PlayerId,
-                            player_periodic_ranking::Column::Score,
-                        ])
-                        .select_from(
-                            Query::select()
-                                .from(PlayerScoreTemp::Table)
-                                .expr(new_period_id)
-                                .column(PlayerScoreTemp::PlayerId)
-                                .column(PlayerScoreTemp::Score)
-                                .take(),
-                        )
-                        .unwrap(),
-                ),
-            )
-            .await
-        })
+        let player_changes = save_scores(
+            txn,
+            &player_tables(),
+            new_period_id,
+            is_global,
+            player_scores
+                .iter()
+                .map(|(player, score)| (player.inner.id, *score)),
+        )
+        .await?;
+        let map_changes = save_scores(
+            txn,
+            &map_tables(),
+            new_period_id,
+            is_global,
+            map_scores.iter().map(|(map, score)| (map.inner.id, *score)),
+        )
         .await?;
 
-        with_temp_table(txn, TempMapScores, async || {
-            try_join_all(map_updates.map(|stmt| txn.execute_raw(stmt))).await?;
-
-            txn.execute_raw(
-                txn.get_database_backend().build(
-                    Query::insert()
-                        .into_table(map_periodic_ranking::Entity.table_ref())
-                        .columns([
-                            map_periodic_ranking::Column::PeriodId,
-                            map_periodic_ranking::Column::MapId,
-                            map_periodic_ranking::Column::Score,
-                        ])
-                        .select_from(
-                            Query::select()
-                                .from(MapScoreTemp::Table)
-                                .expr(new_period_id)
-                                .column(MapScoreTemp::MapId)
-                                .column(MapScoreTemp::Score)
-                                .take(),
-                        )
-                        .unwrap(),
-                ),
-            )
-            .await
-        })
-        .await?;
-
-        Ok(())
+        Ok::<_, DbErr>((player_changes, map_changes))
     })
-    .await;
-    res?;
+    .await?;
+
+    tracing::info!("{player_changes} player scores and {map_changes} map scores changed");
 
     if let Some(pipe) = redis_pipe {
         let mut redis_conn = redis_pool
@@ -381,8 +322,8 @@ async fn update(db: &Database, from: Option<DateTime<Utc>>) -> anyhow::Result<()
 
 /// Runs the global and periodic player/map ranking updates, each at its own interval.
 ///
-/// Both updates run in the same task, so they never overlap (they share the same intermediate
-/// tables). When both are due, the global one runs first, so the periodic one uses fresh global
+/// Both updates run in the same task, so they never overlap (the periodic one reads the scores
+/// written by the global one). When both are due, the global one runs first, so the periodic one uses fresh global
 /// scores, which is notably the case at startup.
 pub async fn run(
     db: Database,
@@ -400,5 +341,121 @@ pub async fn run(
                 update(&db, Some(chrono::Utc::now() - periodic_interval)).await?
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use entity::{maps, players};
+    use sea_orm::QueryOrder as _;
+
+    use super::*;
+
+    async fn current_map_scores<C: ConnectionTrait>(
+        conn: &C,
+        is_global: bool,
+    ) -> anyhow::Result<Vec<(u32, f64)>> {
+        let mut scores = get_current_scores(conn, &map_tables(), is_global)
+            .await?
+            .into_iter()
+            .collect::<Vec<_>>();
+        scores.sort_unstable_by_key(|(id, _)| *id);
+        Ok(scores)
+    }
+
+    async fn map_history<C: ConnectionTrait>(conn: &C) -> anyhow::Result<Vec<(i32, u32, f64)>> {
+        Ok(map_ranking_score_history::Entity::find()
+            .order_by_asc(map_ranking_score_history::Column::PeriodId)
+            .order_by_asc(map_ranking_score_history::Column::MapId)
+            .all(conn)
+            .await?
+            .into_iter()
+            .map(|row| (row.period_id, row.map_id, row.score))
+            .collect())
+    }
+
+    #[tokio::test]
+    async fn save_only_changed_scores() -> anyhow::Result<()> {
+        test_env::wrap(async |db| {
+            let conn = &db.sql_conn;
+
+            players::Entity::insert(players::ActiveModel {
+                id: Set(1),
+                login: Set("login".to_owned()),
+                name: Set("name".to_owned()),
+                role: Set(0),
+                ..Default::default()
+            })
+            .exec(conn)
+            .await?;
+            maps::Entity::insert_many((1..=4).map(|id| maps::ActiveModel {
+                id: Set(id),
+                game_id: Set(format!("map_{id}")),
+                name: Set(format!("map_{id}")),
+                player_id: Set(1),
+                ..Default::default()
+            }))
+            .exec(conn)
+            .await?;
+            ranking_period::Entity::insert_many([1, 2, 3, 4].map(|period_id| {
+                ranking_period::ActiveModel {
+                    period_id: Set(period_id),
+                    period_date: Set(chrono::DateTime::from_timestamp(period_id as i64 * 3600, 0)
+                        .unwrap()
+                        .naive_utc()),
+                    is_global: Set(period_id == 4),
+                }
+            }))
+            .exec(conn)
+            .await?;
+
+            // The scores of 0 aren't stored.
+            let changes = save_scores(
+                conn,
+                &map_tables(),
+                1,
+                false,
+                [(1, 10.), (2, 5.), (3, 0.), (4, 0.)],
+            )
+            .await?;
+            assert_eq!(changes, 2);
+            assert_eq!(current_map_scores(conn, false).await?, [(1, 10.), (2, 5.)]);
+
+            // Only the changed scores are saved. Map 4 is missing, so it keeps its score of 0.
+            let changes =
+                save_scores(conn, &map_tables(), 2, false, [(1, 10.), (2, 7.), (3, 3.)]).await?;
+            assert_eq!(changes, 2);
+            assert_eq!(
+                current_map_scores(conn, false).await?,
+                [(1, 10.), (2, 7.), (3, 3.)]
+            );
+
+            // Map 1 drops to 0 by being missing, so it's removed from the current scores.
+            let changes =
+                save_scores(conn, &map_tables(), 3, false, [(2, 7.), (3, 3.), (4, 0.)]).await?;
+            assert_eq!(changes, 1);
+            assert_eq!(current_map_scores(conn, false).await?, [(2, 7.), (3, 3.)]);
+
+            // The global scores are separate from the periodic ones.
+            let changes = save_scores(conn, &map_tables(), 4, true, [(1, 100.)]).await?;
+            assert_eq!(changes, 1);
+            assert_eq!(current_map_scores(conn, true).await?, [(1, 100.)]);
+            assert_eq!(current_map_scores(conn, false).await?, [(2, 7.), (3, 3.)]);
+
+            assert_eq!(
+                map_history(conn).await?,
+                [
+                    (1, 1, 10.),
+                    (1, 2, 5.),
+                    (2, 2, 7.),
+                    (2, 3, 3.),
+                    (3, 1, 0.),
+                    (4, 1, 100.),
+                ]
+            );
+
+            anyhow::Ok(())
+        })
+        .await
     }
 }

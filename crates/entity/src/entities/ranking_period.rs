@@ -13,47 +13,21 @@ pub struct Model {
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
 pub enum Relation {
-    #[sea_orm(has_many = "super::map_periodic_ranking::Entity")]
-    MapPeriodicRanking,
-    #[sea_orm(has_many = "super::player_periodic_ranking::Entity")]
-    PlayerPeriodicRanking,
+    #[sea_orm(has_many = "super::map_ranking_score_history::Entity")]
+    MapRankingScoreHistory,
+    #[sea_orm(has_many = "super::player_ranking_score_history::Entity")]
+    PlayerRankingScoreHistory,
 }
 
-impl Related<super::map_periodic_ranking::Entity> for Entity {
+impl Related<super::map_ranking_score_history::Entity> for Entity {
     fn to() -> RelationDef {
-        Relation::MapPeriodicRanking.def()
-    }
-}
-
-impl Related<super::player_periodic_ranking::Entity> for Entity {
-    fn to() -> RelationDef {
-        Relation::PlayerPeriodicRanking.def()
+        Relation::MapRankingScoreHistory.def()
     }
 }
 
-impl Related<super::maps::Entity> for Entity {
+impl Related<super::player_ranking_score_history::Entity> for Entity {
     fn to() -> RelationDef {
-        super::map_periodic_ranking::Relation::Maps.def()
-    }
-    fn via() -> Option<RelationDef> {
-        Some(
-            super::map_periodic_ranking::Relation::RankingPeriod
-                .def()
-                .rev(),
-        )
-    }
-}
-
-impl Related<super::players::Entity> for Entity {
-    fn to() -> RelationDef {
-        super::player_periodic_ranking::Relation::Players.def()
-    }
-    fn via() -> Option<RelationDef> {
-        Some(
-            super::player_periodic_ranking::Relation::RankingPeriod
-                .def()
-                .rev(),
-        )
+        Relation::PlayerRankingScoreHistory.def()
     }
 }
 
