@@ -15,7 +15,7 @@ mkenv = { workspace = true }
 records-lib = { path = "../records_lib" }
 sea-orm = { workspace = true }
 serde = { workspace = true }
-sha2 = "0.11.1"
+sha2 = "0.11.2"
 tokio = { workspace = true, features = ["macros"] }
 itertools.workspace = true
 serde_json.workspace = true
