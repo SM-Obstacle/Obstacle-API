@@ -462,6 +462,16 @@ pub(crate) async fn get_records_connection<C: ConnectionTrait + TransactionTrait
     sort: Option<UnorderedRecordSort>,
     filter: Option<RecordsFilter>,
 ) -> GqlResult<connection::Connection<ID, RankedRecord>> {
+    // Across all the records, a rank filter can only be applied by scanning them (see
+    // `get_rank_filtered_records_connection`), which is too slow without a player or a map to
+    // narrow the scan.
+    if filter.as_ref().is_some_and(RecordsFilter::has_rank_filter) {
+        return Err(ApiGqlError::from_gql_error(async_graphql::Error::new(
+            "the rankGt and rankLt filters are only supported by the records connections of a \
+            player or a map",
+        )));
+    }
+
     let base_query = apply_filter(global_records::Entity::find(), filter.as_ref());
 
     get_records_connection_impl(

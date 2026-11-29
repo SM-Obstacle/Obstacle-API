@@ -1,8 +1,11 @@
 //! Tests of the `rankGt` and `rankLt` filters of the records connections.
 //!
 //! On a single map, they are turned into time bounds read off the Redis leaderboard. Across
-//! maps, records are filtered by rank while being scanned. Both must agree with the rank each
-//! record is reported with.
+//! maps, for the records of a player, records are filtered by rank while being scanned. Both
+//! must agree with the rank each record is reported with. The root records connection, which
+//! would scan every record, rejects them.
+//!
+//! The scan tests run on records of many players, to have many records across maps to scan.
 
 use std::time::Duration;
 
@@ -17,6 +20,7 @@ use crate::{
     cursors::{ConnectionParameters, RecordDateCursor},
     objects::{
         map::get_map_records_connection,
+        player::get_player_records_connection,
         records_filter::RecordsFilter,
         root::{RankScanLimits, get_records_connection, get_records_connection_impl},
         sort::UnorderedRecordSort,
@@ -183,18 +187,20 @@ async fn map_rank_filter_tied_times() -> anyhow::Result<()> {
 
 type Page = (Vec<(u32, i32)>, bool, bool, Vec<String>);
 
-async fn queryroot_page(
+async fn across_maps_page(
     db: &records_lib::Database,
     params: ConnectionParameters<RecordDateCursor>,
     filter: Option<RecordsFilter>,
 ) -> anyhow::Result<Page> {
-    let result = get_records_connection(
+    let result = get_records_connection_impl(
         &db.sql_conn,
         &db.redis_pool,
         params,
         Default::default(),
         None,
-        filter,
+        apply_filter(global_records::Entity::find(), filter.as_ref()),
+        filter.as_ref(),
+        RankScanLimits::DEFAULT,
     )
     .await?;
 
@@ -212,7 +218,7 @@ async fn queryroot_page(
 
 /// Across maps, the filter is applied while scanning, and pagination keeps working both ways.
 #[tokio::test]
-async fn queryroot_rank_filter_across_maps() -> anyhow::Result<()> {
+async fn scan_rank_filter_across_maps() -> anyhow::Result<()> {
     setup();
 
     test_env::wrap(async |db| {
@@ -228,31 +234,31 @@ async fn queryroot_rank_filter_across_maps() -> anyhow::Result<()> {
         };
 
         let (records, _, has_next, _) =
-            queryroot_page(&db, first(100, None), rank_filter(None, Some(2))).await?;
+            across_maps_page(&db, first(100, None), rank_filter(None, Some(2))).await?;
         assert_eq!(records, [(1, 1), (6, 1), (11, 1), (16, 1)]);
         assert!(!has_next);
 
         let (records, _, _, _) =
-            queryroot_page(&db, first(100, None), rank_filter(Some(3), Some(5))).await?;
+            across_maps_page(&db, first(100, None), rank_filter(Some(3), Some(5))).await?;
         assert_eq!(records, [(4, 4), (9, 4), (14, 4), (19, 4)]);
 
         // Forward pagination, two by two.
         let (records, has_prev, has_next, cursors) =
-            queryroot_page(&db, first(2, None), rank_filter(None, Some(2))).await?;
+            across_maps_page(&db, first(2, None), rank_filter(None, Some(2))).await?;
         assert_eq!(records, [(1, 1), (6, 1)]);
         assert!(!has_prev);
         assert!(has_next);
 
         let after = RecordDateCursor::decode_cursor(&cursors[1]).unwrap();
         let (records, has_prev, has_next, cursors) =
-            queryroot_page(&db, first(2, Some(after)), rank_filter(None, Some(2))).await?;
+            across_maps_page(&db, first(2, Some(after)), rank_filter(None, Some(2))).await?;
         assert_eq!(records, [(11, 1), (16, 1)]);
         assert!(has_prev);
         assert!(!has_next);
 
         // And backward, from the last one.
         let before = RecordDateCursor::decode_cursor(&cursors[1]).unwrap();
-        let (records, has_prev, has_next, _) = queryroot_page(
+        let (records, has_prev, has_next, _) = across_maps_page(
             &db,
             ConnectionParameters {
                 first: None,
@@ -269,7 +275,7 @@ async fn queryroot_rank_filter_across_maps() -> anyhow::Result<()> {
 
         // Nothing ranks past the end of a leaderboard.
         let (records, _, has_next, _) =
-            queryroot_page(&db, first(100, None), rank_filter(Some(5), None)).await?;
+            across_maps_page(&db, first(100, None), rank_filter(Some(5), None)).await?;
         assert!(records.is_empty());
         assert!(!has_next);
 
@@ -464,7 +470,7 @@ const TIGHT_SCAN_LIMITS: RankScanLimits = RankScanLimits {
 /// first record instead of where the previous scan stopped, so it returned a different, shorter
 /// page, the missing records being pushed to yet another previous page.
 #[tokio::test]
-async fn queryroot_rank_filter_pagination_round_trips() -> anyhow::Result<()> {
+async fn scan_rank_filter_pagination_round_trips() -> anyhow::Result<()> {
     setup();
 
     test_env::wrap(async |db| {
@@ -515,7 +521,7 @@ async fn queryroot_rank_filter_pagination_round_trips() -> anyhow::Result<()> {
 /// When the scan stops at its limit right at the end of the records, there is nothing left to
 /// read, so the page must not announce a next one.
 #[tokio::test]
-async fn queryroot_rank_filter_scan_limit_at_the_end() -> anyhow::Result<()> {
+async fn scan_rank_filter_scan_limit_at_the_end() -> anyhow::Result<()> {
     setup();
 
     test_env::wrap(async |db| {
@@ -548,7 +554,7 @@ async fn queryroot_rank_filter_scan_limit_at_the_end() -> anyhow::Result<()> {
 /// The scenario reported on the PR: a page stops at the scan limit with fewer records than
 /// asked for, and going back from the next page must return that same page.
 #[tokio::test]
-async fn queryroot_rank_filter_back_from_partial_page() -> anyhow::Result<()> {
+async fn scan_rank_filter_back_from_partial_page() -> anyhow::Result<()> {
     setup();
 
     test_env::wrap(async |db| {
@@ -609,6 +615,163 @@ async fn queryroot_rank_filter_back_from_partial_page() -> anyhow::Result<()> {
         )
         .await?;
         assert_eq!(again, page_2);
+
+        anyhow::Ok(())
+    })
+    .await
+}
+
+/// Without a player or a map to narrow it, a rank filter would scan every record, so the root
+/// records connection rejects it.
+#[tokio::test]
+async fn queryroot_rejects_rank_filter() -> anyhow::Result<()> {
+    setup();
+
+    test_env::wrap(async |db| {
+        insert_maps(&db, &[1000, 2000, 3000], 2).await;
+
+        for (gt, lt) in [(Some(1), None), (None, Some(3)), (Some(1), Some(3))] {
+            let result = get_records_connection(
+                &db.sql_conn,
+                &db.redis_pool,
+                Default::default(),
+                Default::default(),
+                None,
+                rank_filter(gt, lt),
+            )
+            .await;
+            assert!(
+                result.is_err(),
+                "rank_gt = {gt:?}, rank_lt = {lt:?} must be rejected"
+            );
+        }
+
+        // The other filters still work.
+        let result = get_records_connection(
+            &db.sql_conn,
+            &db.redis_pool,
+            Default::default(),
+            Default::default(),
+            None,
+            Some(RecordsFilter {
+                time_lt: Some(2000),
+                ..Default::default()
+            }),
+        )
+        .await?;
+        let ids = result
+            .edges
+            .iter()
+            .map(|edge| edge.node.inner.record.record_id)
+            .collect_vec();
+        assert_eq!(ids, [1, 4]);
+
+        anyhow::Ok(())
+    })
+    .await
+}
+
+/// The records of a player span many maps, and are filtered by the rank on each of them.
+#[tokio::test]
+async fn player_rank_filter_across_maps() -> anyhow::Result<()> {
+    setup();
+
+    test_env::wrap(async |db| {
+        // 3 players on 4 maps. On map `m`, the player `m % 3 + 1` is first, and the others
+        // follow in order: player 1 ranks 1, 3, 2, 1 on the maps 0 to 3.
+        let map_ids = (0..4).map(|_| test_env::get_map_id()).collect_vec();
+        let now = chrono::Utc::now().naive_utc().trunc_subsecs(0);
+
+        players::Entity::insert_many((1..=3).map(|id| players::ActiveModel {
+            id: Set(id),
+            login: Set(format!("player_{id}_login")),
+            name: Set(format!("player_{id}_name")),
+            role: Set(0),
+            ..Default::default()
+        }))
+        .exec(&db.sql_conn)
+        .await?;
+
+        maps::Entity::insert_many(map_ids.iter().enumerate().map(|(i, map_id)| {
+            maps::ActiveModel {
+                id: Set(*map_id),
+                game_id: Set(format!("map_uid_{i}")),
+                name: Set(format!("map_name_{i}")),
+                player_id: Set(1),
+                ..Default::default()
+            }
+        }))
+        .exec(&db.sql_conn)
+        .await?;
+
+        let rows = map_ids
+            .iter()
+            .enumerate()
+            .flat_map(|(m, map_id)| {
+                (0..3u32).map(move |position| {
+                    let player_id = (m as u32 + position) % 3 + 1;
+                    (*map_id, m, player_id, position)
+                })
+            })
+            .collect_vec();
+        records::Entity::insert_many(rows.iter().enumerate().map(
+            |(i, &(map_id, m, player_id, position))| records::ActiveModel {
+                record_id: Set(i as u32 + 1),
+                map_id: Set(map_id),
+                record_player_id: Set(player_id),
+                flags: Set(682),
+                time: Set(1000 * (position as i32 + 1)),
+                respawn_count: Set(0),
+                // Player 1's records are listed by map, by date descending.
+                record_date: Set(now - Duration::from_secs(3600 * (m as u64 + 1))),
+                ..Default::default()
+            },
+        ))
+        .exec(&db.sql_conn)
+        .await?;
+
+        let ranks_of_player_1 = async |filter| {
+            let result = get_player_records_connection(
+                &db.sql_conn,
+                &db.redis_pool,
+                1,
+                Default::default(),
+                Default::default(),
+                None,
+                filter,
+            )
+            .await?;
+            anyhow::Ok(
+                result
+                    .edges
+                    .into_iter()
+                    .map(|edge| {
+                        let ranked = edge.node.inner;
+                        (ranked.record.map_id, ranked.rank)
+                    })
+                    .collect_vec(),
+            )
+        };
+
+        let [m0, m1, m2, m3] = map_ids[..] else {
+            unreachable!()
+        };
+        assert_eq!(
+            ranks_of_player_1(None).await?,
+            [(m0, 1), (m1, 3), (m2, 2), (m3, 1)]
+        );
+        assert_eq!(
+            ranks_of_player_1(rank_filter(None, Some(2))).await?,
+            [(m0, 1), (m3, 1)]
+        );
+        assert_eq!(
+            ranks_of_player_1(rank_filter(Some(1), None)).await?,
+            [(m1, 3), (m2, 2)]
+        );
+        assert_eq!(
+            ranks_of_player_1(rank_filter(Some(1), Some(3))).await?,
+            [(m2, 2)]
+        );
 
         anyhow::Ok(())
     })
