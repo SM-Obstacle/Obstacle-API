@@ -1,0 +1,20 @@
+[package]
+name = "admin-gui"
+version.workspace = true
+edition = "2024"
+description = "The graphical client of the administration server."
+
+# Never built in the Docker images: it runs on the machines of the users.
+
+[dependencies]
+admin-proto = { path = "../admin-proto" }
+chrono = { workspace = true }
+eframe = { version = "0.37.0", features = ["persistence"] }
+reqwest = { workspace = true, features = ["query"] }
+rfd = "0.18.0"
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["env-filter"] }

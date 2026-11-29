@@ -2,8 +2,10 @@
 
 use std::collections::HashMap;
 
-use admin_proto::events::{CreateEdition, CreateEvent, Edition, Event, is_valid_event_handle};
-use entity::{event, event_edition, event_edition_maps};
+use admin_proto::events::{
+    Category, CreateEdition, CreateEvent, Edition, Event, is_valid_event_handle,
+};
+use entity::{event, event_category, event_edition, event_edition_categories, event_edition_maps};
 use sea_orm::{
     ActiveValue::Set, ColumnTrait as _, ConnectionTrait, EntityTrait as _, QueryFilter as _,
     QueryOrder as _, QuerySelect as _,
@@ -33,7 +35,32 @@ async fn map_counts<C: ConnectionTrait>(
         .collect())
 }
 
-fn to_edition(model: event_edition::Model, map_count: u32) -> Edition {
+/// The categories of each edition, by `(event_id, edition_id)`.
+async fn categories<C: ConnectionTrait>(
+    conn: &C,
+    event_id: Option<u32>,
+) -> ServerResult<HashMap<(u32, u32), Vec<Category>>> {
+    let mut query = event_edition_categories::Entity::find()
+        .find_also_related(event_category::Entity)
+        .order_by_asc(event_category::Column::Id);
+    if let Some(event_id) = event_id {
+        query = query.filter(event_edition_categories::Column::EventId.eq(event_id));
+    }
+    let mut out: HashMap<(u32, u32), Vec<Category>> = HashMap::new();
+    for (link, category) in query.all(conn).await? {
+        let Some(category) = category else { continue };
+        out.entry((link.event_id, link.edition_id))
+            .or_default()
+            .push(Category {
+                handle: category.handle,
+                name: category.name,
+                hex_color: category.hex_color,
+            });
+    }
+    Ok(out)
+}
+
+fn to_edition(model: event_edition::Model, map_count: u32, categories: Vec<Category>) -> Edition {
     Edition {
         id: model.id,
         name: model.name,
@@ -47,6 +74,7 @@ fn to_edition(model: event_edition::Model, map_count: u32) -> Edition {
         non_original_maps: model.non_original_maps != 0,
         is_transparent: model.is_transparent != 0,
         map_count,
+        categories,
     }
 }
 
@@ -55,6 +83,7 @@ async fn editions_of<C: ConnectionTrait>(
     event_id: Option<u32>,
 ) -> ServerResult<HashMap<u32, Vec<Edition>>> {
     let counts = map_counts(conn, event_id).await?;
+    let mut categories = categories(conn, event_id).await?;
     let mut query = event_edition::Entity::find()
         .order_by_asc(event_edition::Column::EventId)
         .order_by_desc(event_edition::Column::Id);
@@ -67,9 +96,12 @@ async fn editions_of<C: ConnectionTrait>(
             .get(&(model.event_id, model.id))
             .copied()
             .unwrap_or_default();
-        out.entry(model.event_id)
-            .or_default()
-            .push(to_edition(model, count));
+        out.entry(model.event_id).or_default().push({
+            let categories = categories
+                .remove(&(model.event_id, model.id))
+                .unwrap_or_default();
+            to_edition(model, count, categories)
+        });
     }
     Ok(out)
 }
@@ -225,5 +257,5 @@ pub async fn create_edition<C: ConnectionTrait>(
         .one(conn)
         .await?
         .ok_or_else(|| ServerError::internal("the inserted edition is missing"))?;
-    Ok(to_edition(model, 0))
+    Ok(to_edition(model, 0, Vec::new()))
 }

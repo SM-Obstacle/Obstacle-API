@@ -54,6 +54,20 @@ pub struct Edition {
     pub is_transparent: bool,
     /// The number of maps in the edition.
     pub map_count: u32,
+    /// The categories the maps of the edition can be in.
+    #[serde(default)]
+    pub categories: Vec<Category>,
+}
+
+/// A category of maps in an edition, such as White, Green, ...
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Category {
+    /// The handle of the category, which identifies it.
+    pub handle: String,
+    /// The name of the category.
+    pub name: String,
+    /// The hex color of the category, e.g. `fff`.
+    pub hex_color: Option<String>,
 }
 
 /// The body of `POST /events`.
