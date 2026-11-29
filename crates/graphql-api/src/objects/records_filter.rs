@@ -25,9 +25,13 @@ pub struct RecordsFilter {
     pub time_lt: Option<i32>,
 
     /// Filter records with a rank strictly greater than this value.
+    ///
+    /// Only supported by the records connections of a player or a map.
     pub rank_gt: Option<i32>,
 
     /// Filter records with a rank strictly less than this value.
+    ///
+    /// Only supported by the records connections of a player or a map.
     pub rank_lt: Option<i32>,
 }
 
