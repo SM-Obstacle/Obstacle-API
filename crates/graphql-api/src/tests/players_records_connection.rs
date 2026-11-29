@@ -130,6 +130,7 @@ async fn test_default_page(is_desc: bool) -> anyhow::Result<()> {
                     cursor: RecordDateCursor {
                         record_date,
                         data: i + 1,
+                        scan: None,
                     }
                     .encode_cursor(),
                     rank: 1,
@@ -336,6 +337,7 @@ async fn test_first_x_after_y(
                     RecordDateCursor {
                         record_date: record_dates[idx].and_utc(),
                         data: idx as u32 + 1,
+                        scan: None,
                     }
                 }),
                 ..Default::default()
@@ -377,6 +379,7 @@ async fn test_first_x_after_y(
                     cursor: RecordDateCursor {
                         record_date,
                         data: i as u32 + 1,
+                        scan: None,
                     }
                     .encode_cursor(),
                     rank: 1,
@@ -503,6 +506,7 @@ async fn test_last_x_before_y(
                     RecordDateCursor {
                         record_date: record_dates[idx].and_utc(),
                         data: idx as u32 + 1,
+                        scan: None,
                     }
                 }),
                 after: None,
@@ -541,6 +545,7 @@ async fn test_last_x_before_y(
                     cursor: RecordDateCursor {
                         record_date,
                         data: i as u32 + 1,
+                        scan: None,
                     }
                     .encode_cursor(),
                     rank: 1,

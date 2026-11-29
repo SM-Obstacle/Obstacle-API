@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use async_graphql::connection::CursorType as _;
 use chrono::SubsecRound;
-use entity::{maps, players, records};
+use entity::{global_records, maps, players, records};
 use itertools::Itertools;
 use sea_orm::{ActiveValue::Set, EntityTrait};
 
@@ -16,9 +16,14 @@ use crate::{
     config::InitError,
     cursors::{ConnectionParameters, RecordDateCursor},
     objects::{
-        map::get_map_records_connection, records_filter::RecordsFilter,
-        root::get_records_connection,
+        map::get_map_records_connection,
+        records_filter::RecordsFilter,
+        root::{RankScanLimits, get_records_connection, get_records_connection_impl},
+        sort::UnorderedRecordSort,
+        sort_order::SortOrder,
+        sortable_fields::UnorderedRecordSortableField,
     },
+    utils::records_filter::apply_filter,
 };
 
 fn setup() {
@@ -267,6 +272,343 @@ async fn queryroot_rank_filter_across_maps() -> anyhow::Result<()> {
             queryroot_page(&db, first(100, None), rank_filter(Some(5), None)).await?;
         assert!(records.is_empty());
         assert!(!has_next);
+
+        anyhow::Ok(())
+    })
+    .await
+}
+
+/// A page of a rank-filtered connection, as a client sees it.
+#[derive(Debug, Clone, PartialEq)]
+struct ScanPage {
+    record_ids: Vec<u32>,
+    has_previous_page: bool,
+    has_next_page: bool,
+    start_cursor: Option<String>,
+    end_cursor: Option<String>,
+}
+
+/// Fetches a page of the records connection through the rank-filtered scan, with the provided
+/// scan limits.
+async fn scan_page(
+    db: &records_lib::Database,
+    params: ConnectionParameters<RecordDateCursor>,
+    filter: &RecordsFilter,
+    sort: Option<UnorderedRecordSort>,
+    limits: RankScanLimits,
+) -> anyhow::Result<ScanPage> {
+    let result = get_records_connection_impl(
+        &db.sql_conn,
+        &db.redis_pool,
+        params,
+        Default::default(),
+        sort,
+        apply_filter(global_records::Entity::find(), Some(filter)),
+        Some(filter),
+        limits,
+    )
+    .await?;
+
+    Ok(ScanPage {
+        record_ids: result
+            .edges
+            .iter()
+            .map(|edge| edge.node.inner.record.record_id)
+            .collect(),
+        has_previous_page: result.has_previous_page,
+        has_next_page: result.has_next_page,
+        start_cursor: result.edges.first().map(|edge| edge.cursor.0.clone()),
+        end_cursor: result.edges.last().map(|edge| edge.cursor.0.clone()),
+    })
+}
+
+fn forward(page_size: usize, after: Option<&str>) -> ConnectionParameters<RecordDateCursor> {
+    ConnectionParameters {
+        first: Some(page_size),
+        after: after.map(|c| RecordDateCursor::decode_cursor(c).unwrap()),
+        last: None,
+        before: None,
+    }
+}
+
+fn backward(page_size: usize, before: &str) -> ConnectionParameters<RecordDateCursor> {
+    ConnectionParameters {
+        first: None,
+        after: None,
+        last: Some(page_size),
+        before: Some(RecordDateCursor::decode_cursor(before).unwrap()),
+    }
+}
+
+/// Walks the whole connection forward, then checks that it reads the same both ways.
+///
+/// * The forward pages list every expected record exactly once, in order.
+/// * Going back from a page (`before` its start cursor) returns exactly the previous page.
+/// * Going forward again from that page (`after` its end cursor) returns the page we came
+///   from.
+///
+/// This must hold whether the scan fills the pages or stops at its limit, leaving them partly
+/// filled.
+async fn check_pagination_round_trips(
+    db: &records_lib::Database,
+    filter: &RecordsFilter,
+    sort: Option<UnorderedRecordSort>,
+    page_size: usize,
+    limits: RankScanLimits,
+    expected: &[u32],
+) -> anyhow::Result<()> {
+    let ctx = format!("page size {page_size}, sort {sort:?}, {limits:?}");
+
+    let mut pages = Vec::<ScanPage>::new();
+    loop {
+        let after = pages.last().map(|page| {
+            page.end_cursor
+                .as_deref()
+                .unwrap_or_else(|| panic!("{ctx}: a page with a next page has no end cursor"))
+        });
+        let page = scan_page(db, forward(page_size, after), filter, sort, limits).await?;
+        assert!(
+            page.record_ids.len() <= page_size,
+            "{ctx}: page {} is too long",
+            pages.len()
+        );
+        assert_eq!(
+            page.has_previous_page,
+            !pages.is_empty(),
+            "{ctx}: hasPreviousPage of forward page {}",
+            pages.len()
+        );
+        let has_next = page.has_next_page;
+        pages.push(page);
+        if !has_next {
+            break;
+        }
+        assert!(
+            pages.len() <= expected.len() + 1,
+            "{ctx}: pagination never ends"
+        );
+    }
+
+    let walked = pages
+        .iter()
+        .flat_map(|page| page.record_ids.iter().copied())
+        .collect_vec();
+    assert_eq!(walked, expected, "{ctx}: forward walk");
+    // A scan stopping at its limit cannot tell whether the records it did not read match, so
+    // the page after it may be empty, but only at the end, where the scan then runs out.
+    if pages.last().is_some_and(|page| page.record_ids.is_empty()) {
+        pages.pop();
+    }
+    assert!(
+        pages.iter().all(|page| !page.record_ids.is_empty()),
+        "{ctx}: forward walk returned an empty page: {pages:#?}"
+    );
+
+    for (i, pair) in pages.windows(2).enumerate() {
+        let [previous, next] = pair else {
+            unreachable!()
+        };
+
+        let back = scan_page(
+            db,
+            backward(page_size, next.start_cursor.as_deref().unwrap()),
+            filter,
+            sort,
+            limits,
+        )
+        .await?;
+        assert_eq!(
+            back.record_ids,
+            previous.record_ids,
+            "{ctx}: going back from page {} must return page {i}",
+            i + 1
+        );
+        assert_eq!(
+            back.has_previous_page,
+            i > 0,
+            "{ctx}: hasPreviousPage going back to page {i}"
+        );
+        assert!(
+            back.has_next_page,
+            "{ctx}: hasNextPage going back to page {i}"
+        );
+
+        let again = scan_page(
+            db,
+            forward(page_size, back.end_cursor.as_deref()),
+            filter,
+            sort,
+            limits,
+        )
+        .await?;
+        assert_eq!(
+            again.record_ids,
+            next.record_ids,
+            "{ctx}: going forward again from page {i} must return page {}",
+            i + 1
+        );
+    }
+
+    anyhow::Ok(())
+}
+
+/// Scan limits small enough for a page to stop before it is full, with a few dozen records.
+const TIGHT_SCAN_LIMITS: RankScanLimits = RankScanLimits {
+    first_batch_factor: 1,
+    max_batch_size: 4,
+    max_scanned: 12,
+};
+
+/// Regression test: with `rankGt` matching few records, a page stopped at the scan limit with
+/// fewer records than asked for. Going back from the next page then scanned from that page's
+/// first record instead of where the previous scan stopped, so it returned a different, shorter
+/// page, the missing records being pushed to yet another previous page.
+#[tokio::test]
+async fn queryroot_rank_filter_pagination_round_trips() -> anyhow::Result<()> {
+    setup();
+
+    test_env::wrap(async |db| {
+        // 16 maps of 5 records, listed in record ID order by date descending (the default).
+        insert_maps(&db, &[1000, 2000, 3000, 4000, 5000], 16).await;
+        let all_ids = (1..=80).collect_vec();
+
+        let desc = None;
+        let asc = Some(UnorderedRecordSort {
+            field: UnorderedRecordSortableField::Date,
+            order: Some(SortOrder::Descending),
+        });
+
+        // Only the last record of each map: one match every 5 scanned records.
+        let last_on_map = rank_filter(Some(4), None).unwrap();
+        let last_ids = all_ids
+            .iter()
+            .copied()
+            .filter(|id| id % 5 == 0)
+            .collect_vec();
+        // The first 3 of each map: 3 matches, then a gap of 2.
+        let podium = rank_filter(None, Some(4)).unwrap();
+        let podium_ids = all_ids
+            .iter()
+            .copied()
+            .filter(|id| (id - 1) % 5 < 3)
+            .collect_vec();
+
+        for (filter, expected) in [(&last_on_map, &last_ids), (&podium, &podium_ids)] {
+            let reversed = expected.iter().rev().copied().collect_vec();
+            for (sort, expected) in [(desc, expected), (asc, &reversed)] {
+                for page_size in [2, 7] {
+                    for limits in [TIGHT_SCAN_LIMITS, RankScanLimits::DEFAULT] {
+                        check_pagination_round_trips(
+                            &db, filter, sort, page_size, limits, expected,
+                        )
+                        .await?;
+                    }
+                }
+            }
+        }
+
+        anyhow::Ok(())
+    })
+    .await
+}
+
+/// When the scan stops at its limit right at the end of the records, there is nothing left to
+/// read, so the page must not announce a next one.
+#[tokio::test]
+async fn queryroot_rank_filter_scan_limit_at_the_end() -> anyhow::Result<()> {
+    setup();
+
+    test_env::wrap(async |db| {
+        // 12 records, as many as the scan reads at most: the scan reads them all.
+        insert_maps(&db, &[1000, 2000, 3000, 4000], 3).await;
+        let filter = rank_filter(Some(3), None).unwrap();
+
+        let page = scan_page(&db, forward(10, None), &filter, None, TIGHT_SCAN_LIMITS).await?;
+        assert_eq!(page.record_ids, [4, 8, 12]);
+        assert!(!page.has_previous_page);
+        assert!(!page.has_next_page);
+
+        let back = scan_page(
+            &db,
+            backward(10, page.end_cursor.as_deref().unwrap()),
+            &filter,
+            None,
+            TIGHT_SCAN_LIMITS,
+        )
+        .await?;
+        assert_eq!(back.record_ids, [4, 8]);
+        assert!(!back.has_previous_page);
+        assert!(back.has_next_page);
+
+        anyhow::Ok(())
+    })
+    .await
+}
+
+/// The scenario reported on the PR: a page stops at the scan limit with fewer records than
+/// asked for, and going back from the next page must return that same page.
+#[tokio::test]
+async fn queryroot_rank_filter_back_from_partial_page() -> anyhow::Result<()> {
+    setup();
+
+    test_env::wrap(async |db| {
+        // 24 records on a single map, listed in record ID order. Records 1, 2, 11, 12 and 21
+        // have the 5 slowest times, so they rank above 19.
+        let slowest = [1, 2, 11, 12, 21];
+        let times = (1..=24)
+            .map(|id| {
+                if slowest.contains(&id) {
+                    100_000 + id
+                } else {
+                    id
+                }
+            })
+            .collect_vec();
+        insert_maps(&db, &times, 1).await;
+        let filter = rank_filter(Some(19), None).unwrap();
+
+        // The scan stops after 12 records: 4 of them match, fewer than the 10 asked for.
+        let page_1 = scan_page(&db, forward(10, None), &filter, None, TIGHT_SCAN_LIMITS).await?;
+        assert_eq!(page_1.record_ids, [1, 2, 11, 12]);
+        assert!(!page_1.has_previous_page);
+        assert!(page_1.has_next_page);
+
+        let page_2 = scan_page(
+            &db,
+            forward(10, page_1.end_cursor.as_deref()),
+            &filter,
+            None,
+            TIGHT_SCAN_LIMITS,
+        )
+        .await?;
+        assert_eq!(page_2.record_ids, [21]);
+        assert!(page_2.has_previous_page);
+        assert!(!page_2.has_next_page);
+
+        // Going back must return the whole first page, not only the records within 12 of 21
+        // ([11, 12]), with 1 and 2 pushed to yet another previous page.
+        let back = scan_page(
+            &db,
+            backward(10, page_2.start_cursor.as_deref().unwrap()),
+            &filter,
+            None,
+            TIGHT_SCAN_LIMITS,
+        )
+        .await?;
+        assert_eq!(back.record_ids, page_1.record_ids);
+        assert!(!back.has_previous_page);
+        assert!(back.has_next_page);
+
+        // And forward again from there returns the second page.
+        let again = scan_page(
+            &db,
+            forward(10, back.end_cursor.as_deref()),
+            &filter,
+            None,
+            TIGHT_SCAN_LIMITS,
+        )
+        .await?;
+        assert_eq!(again, page_2);
 
         anyhow::Ok(())
     })

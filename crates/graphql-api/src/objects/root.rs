@@ -28,8 +28,9 @@ use sea_orm::{
 
 use crate::{
     cursors::{
-        ConnectionParameters, F64Cursor, RecordDateCursor, TextCursor, expr_tuple::IntoExprTuple,
-        query_builder::CursorQueryBuilder, query_trait::CursorPaginable,
+        ConnectionParameters, F64Cursor, RecordDateCursor, RecordDatePosition, ScanResume,
+        TextCursor, expr_tuple::IntoExprTuple, query_builder::CursorQueryBuilder,
+        query_trait::CursorPaginable,
     },
     error::{self, ApiGqlError, CursorDecodeError, CursorDecodeErrorKind, GqlResult},
     objects::{
@@ -125,6 +126,7 @@ async fn get_records<C: ConnectionTrait + StreamTrait>(
     Ok(ranked_records)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn get_records_connection_impl<C: ConnectionTrait + TransactionTrait>(
     conn: &C,
     redis_pool: &RedisPool,
@@ -133,6 +135,7 @@ pub(crate) async fn get_records_connection_impl<C: ConnectionTrait + Transaction
     sort: Option<UnorderedRecordSort>,
     base_query: Select<global_records::Entity>,
     filter: Option<&RecordsFilter>,
+    scan_limits: RankScanLimits,
 ) -> GqlResult<connection::Connection<ID, RankedRecord>> {
     let pagination_input = PaginationInput::try_from_input(connection_parameters)?;
 
@@ -163,6 +166,7 @@ pub(crate) async fn get_records_connection_impl<C: ConnectionTrait + Transaction
                     is_sort_asc,
                     event,
                     filter,
+                    scan_limits,
                 )
                 .await
             },
@@ -206,6 +210,7 @@ pub(crate) async fn get_records_connection_impl<C: ConnectionTrait + Transaction
                 ID(RecordDateCursor {
                     record_date: record.record_date.and_utc(),
                     data: record.record_id,
+                    scan: None,
                 }
                 .encode_cursor()),
                 records::RankedRecord {
@@ -219,14 +224,23 @@ pub(crate) async fn get_records_connection_impl<C: ConnectionTrait + Transaction
     Ok(connection)
 }
 
+fn record_date_position(record: &global_records::Model) -> RecordDatePosition {
+    RecordDatePosition {
+        record_date: record.record_date.and_utc(),
+        data: record.record_id,
+    }
+}
+
 fn record_date_edge(
     record: global_records::Model,
     rank: i32,
+    scan: Option<ScanResume>,
 ) -> connection::Edge<ID, RankedRecord, connection::EmptyFields> {
     connection::Edge::new(
         ID(RecordDateCursor {
             record_date: record.record_date.and_utc(),
             data: record.record_id,
+            scan,
         }
         .encode_cursor()),
         records::RankedRecord {
@@ -237,12 +251,27 @@ fn record_date_edge(
     )
 }
 
-/// The size of the first batch of records scanned by a rank-filtered connection, relative to the
-/// page size. Each following batch doubles, up to [`RANK_FILTER_MAX_BATCH_SIZE`].
-const RANK_FILTER_FIRST_BATCH_FACTOR: usize = 2;
-const RANK_FILTER_MAX_BATCH_SIZE: usize = 1000;
-/// The amount of records a rank-filtered connection scans at most for a single page.
-const RANK_FILTER_MAX_SCANNED: usize = 5_000;
+/// How a rank-filtered connection scans the records (see [`get_rank_filtered_records_connection`]).
+///
+/// Only the tests use other values than [`RankScanLimits::DEFAULT`], to reach the scan limit
+/// with a few records.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RankScanLimits {
+    /// The size of the first batch of scanned records, relative to the page size. Each
+    /// following batch doubles, up to `max_batch_size`.
+    pub first_batch_factor: usize,
+    pub max_batch_size: usize,
+    /// The amount of records scanned at most for a single page.
+    pub max_scanned: usize,
+}
+
+impl RankScanLimits {
+    pub(crate) const DEFAULT: Self = Self {
+        first_batch_factor: 2,
+        max_batch_size: 1000,
+        max_scanned: 5_000,
+    };
+}
 
 /// Returns a page of records spanning many maps, filtered by rank.
 ///
@@ -251,10 +280,16 @@ const RANK_FILTER_MAX_SCANNED: usize = 5_000;
 /// that grow, their ranks are read from Redis (one pipelined round trip per batch), and only
 /// the ones within the bounds are kept, until the page is full.
 ///
-/// The scan stops after [`RANK_FILTER_MAX_SCANNED`] records. The page is then returned as it
-/// is, telling that more may follow, so the client can continue from its last record. If no
+/// The scan stops after [`RankScanLimits::max_scanned`] records. The page is then returned as
+/// it is, telling that more may follow, so the client can continue from its last record. If no
 /// record at all was found by then, there is no cursor to continue from, and an error asks for
 /// narrower filters instead.
+///
+/// The records read but filtered out belong to no page, so the edges at both ends of a page
+/// carry in their cursor where its scan started and stopped (see [`ScanResume`]). The
+/// neighbor pages then continue from there, and paginating back and forth always returns the
+/// same pages.
+#[allow(clippy::too_many_arguments)]
 async fn get_rank_filtered_records_connection<C: ConnectionTrait>(
     conn: &C,
     redis_conn: &mut RedisConnection,
@@ -263,6 +298,7 @@ async fn get_rank_filtered_records_connection<C: ConnectionTrait>(
     is_sort_asc: bool,
     event: OptEvent<'_>,
     filter: &RecordsFilter,
+    limits: RankScanLimits,
 ) -> GqlResult<connection::Connection<ID, RankedRecord>> {
     let is_backward = matches!(pagination_input.dir, PaginationDirection::Before { .. });
     // One more record than the page size tells whether there is a next page.
@@ -271,24 +307,21 @@ async fn get_rank_filtered_records_connection<C: ConnectionTrait>(
     // The last record scanned so far, from which the next batch starts.
     let mut boundary = pagination_input
         .get_cursor()
-        .map(|cursor| RecordDateCursor {
-            record_date: cursor.record_date,
-            data: cursor.data,
-        });
-    let mut next_batch_size = Ord::min(
-        wanted * RANK_FILTER_FIRST_BATCH_FACTOR,
-        RANK_FILTER_MAX_BATCH_SIZE,
-    );
+        .map(|cursor| cursor.scan_start(is_backward));
+    let mut next_batch_size = Ord::min(wanted * limits.first_batch_factor, limits.max_batch_size);
     let mut scanned = 0;
     let mut exhausted = false;
+    // The first and last records scanned, in scan order.
+    let mut first_scanned = None;
+    let mut last_scanned = None;
     // In scan order, so reversed when paginating backward.
     let mut matched = Vec::with_capacity(wanted);
 
     while matched.len() < wanted {
-        if scanned >= RANK_FILTER_MAX_SCANNED {
+        if scanned >= limits.max_scanned {
             break;
         }
-        let batch_size = Ord::min(next_batch_size, RANK_FILTER_MAX_SCANNED - scanned);
+        let batch_size = Ord::min(next_batch_size, limits.max_scanned - scanned);
 
         let mut query = base_query.clone().paginate_cursor_by((
             global_records::Column::RecordDate,
@@ -299,13 +332,15 @@ async fn get_rank_filtered_records_connection<C: ConnectionTrait>(
         } else {
             query.desc();
         }
+        // One more record than the batch tells whether the scan reached the end, even when it
+        // stops at its limit.
         if is_backward {
-            query.last(batch_size as _);
+            query.last(batch_size as u64 + 1);
             if let Some(boundary) = &boundary {
                 query.before(boundary);
             }
         } else {
-            query.first(batch_size as _);
+            query.first(batch_size as u64 + 1);
             if let Some(boundary) = &boundary {
                 query.after(boundary);
             }
@@ -313,21 +348,20 @@ async fn get_rank_filtered_records_connection<C: ConnectionTrait>(
 
         // The rows come in the order of the connection, whatever the direction.
         let mut rows = query.all(conn).await?;
-        scanned += rows.len();
-        if rows.len() < batch_size {
-            exhausted = true;
-        }
         if is_backward {
             rows.reverse();
         }
+        exhausted = rows.len() <= batch_size;
+        rows.truncate(batch_size);
+        scanned += rows.len();
 
-        let Some(last) = rows.last() else {
+        let (Some(first), Some(last)) = (rows.first(), rows.last()) else {
             break;
         };
-        boundary = Some(RecordDateCursor {
-            record_date: last.record_date.and_utc(),
-            data: last.record_id,
-        });
+        first_scanned.get_or_insert_with(|| record_date_position(first));
+        let last = record_date_position(last);
+        boundary = Some(last.clone().into());
+        last_scanned = Some(last);
 
         let ranks = ranks::get_ranks(
             conn,
@@ -347,10 +381,11 @@ async fn get_rank_filtered_records_connection<C: ConnectionTrait>(
         if exhausted {
             break;
         }
-        next_batch_size = Ord::min(batch_size * 2, RANK_FILTER_MAX_BATCH_SIZE);
+        next_batch_size = Ord::min(batch_size * 2, limits.max_batch_size);
     }
 
-    let has_more = matched.len() > pagination_input.limit || !exhausted;
+    let is_full = matched.len() > pagination_input.limit;
+    let has_more = is_full || !exhausted;
 
     if matched.is_empty() && !exhausted {
         return Err(ApiGqlError::from_gql_error(async_graphql::Error::new(
@@ -362,8 +397,51 @@ async fn get_rank_filtered_records_connection<C: ConnectionTrait>(
     }
 
     matched.truncate(pagination_input.limit);
+
+    // The page coming before, in scan order, ends where this scan started.
+    let near_resume = first_scanned
+        .filter(|_| pagination_input.get_cursor().is_some())
+        .filter(|position| {
+            matched
+                .first()
+                .is_none_or(|(record, _)| record_date_position(record) != *position)
+        });
+    // The page coming after, in scan order, starts where this scan stopped. When the page is
+    // full, the scan stopped at its last record: what it read past it belongs to the next page.
+    let far_resume = last_scanned
+        .filter(|_| !is_full && !exhausted)
+        .filter(|position| {
+            matched
+                .last()
+                .is_none_or(|(record, _)| record_date_position(record) != *position)
+        });
+
+    let last_index = matched.len().saturating_sub(1);
+    let mut edges = matched
+        .into_iter()
+        .enumerate()
+        .map(|(i, (record, rank))| {
+            let near = if i == 0 { near_resume.clone() } else { None };
+            let far = if i == last_index {
+                far_resume.clone()
+            } else {
+                None
+            };
+            // In scan order, `near` comes before the page and `far` after it, which is the
+            // other way around when paginating backward.
+            let (after, before) = if is_backward {
+                (near, far)
+            } else {
+                (far, near)
+            };
+            let scan =
+                (after.is_some() || before.is_some()).then_some(ScanResume { after, before });
+            record_date_edge(record, rank, scan)
+        })
+        .collect::<Vec<_>>();
+
     if is_backward {
-        matched.reverse();
+        edges.reverse();
     }
 
     let mut connection = if is_backward {
@@ -371,12 +449,7 @@ async fn get_rank_filtered_records_connection<C: ConnectionTrait>(
     } else {
         connection::Connection::new(pagination_input.get_cursor().is_some(), has_more)
     };
-
-    connection.edges.extend(
-        matched
-            .into_iter()
-            .map(|(record, rank)| record_date_edge(record, rank)),
-    );
+    connection.edges.extend(edges);
 
     Ok(connection)
 }
@@ -399,6 +472,7 @@ pub(crate) async fn get_records_connection<C: ConnectionTrait + TransactionTrait
         sort,
         base_query,
         filter.as_ref(),
+        RankScanLimits::DEFAULT,
     )
     .await
 }

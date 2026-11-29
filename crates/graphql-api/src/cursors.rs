@@ -142,6 +142,66 @@ pub struct RecordDateCursor<T = u32> {
     #[serde(with = "datetime_serde")]
     pub record_date: DateTime<Utc>,
     pub data: T,
+    /// Set only on the cursors of a rank-filtered connection, when its scan must resume
+    /// elsewhere than at the record of the cursor.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scan: Option<ScanResume<T>>,
+}
+
+impl<T: Clone> RecordDateCursor<T> {
+    /// Returns the position a rank-filtered scan resumes from, when this cursor is used as
+    /// `after` (`backward` is false) or `before` (`backward` is true).
+    pub(crate) fn scan_start(&self, backward: bool) -> RecordDateCursor<T> {
+        let resume = self.scan.as_ref().and_then(|scan| {
+            if backward {
+                scan.before.as_ref()
+            } else {
+                scan.after.as_ref()
+            }
+        });
+        match resume {
+            Some(position) => position.clone().into(),
+            None => RecordDateCursor {
+                record_date: self.record_date,
+                data: self.data.clone(),
+                scan: None,
+            },
+        }
+    }
+}
+
+/// The position of a record in the records ordered by date.
+#[derive(PartialEq, Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct RecordDatePosition<T = u32> {
+    #[serde(with = "datetime_serde")]
+    pub record_date: DateTime<Utc>,
+    pub data: T,
+}
+
+impl<T> From<RecordDatePosition<T>> for RecordDateCursor<T> {
+    fn from(value: RecordDatePosition<T>) -> Self {
+        Self {
+            record_date: value.record_date,
+            data: value.data,
+            scan: None,
+        }
+    }
+}
+
+/// Where a rank-filtered scan resumes from a cursor.
+///
+/// Such a scan reads more records than it returns: between two pages, there are records it read
+/// but filtered out, and it may stop at its limit before filling a page. So a page must continue
+/// from where the scan of its neighbor stopped, not from the neighbor's edge record, or two
+/// neighbor pages would not cover the same records both ways.
+#[derive(PartialEq, Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ScanResume<T = u32> {
+    /// When the cursor is used as `after`, the scan reads the records after this one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub after: Option<RecordDatePosition<T>>,
+    /// When the cursor is used as `before`, the scan reads the records before this one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub before: Option<RecordDatePosition<T>>,
 }
 
 impl<T> CursorType for RecordDateCursor<T>
@@ -433,6 +493,7 @@ mod tests {
             &RecordDateCursor {
                 record_date: DateTime::from_timestamp_millis(10).unwrap(),
                 data: 0,
+                scan: None,
             },
             r#"record_date:{"record_date":10,"data":0}"#,
         );
@@ -447,10 +508,12 @@ mod tests {
             &RecordDateCursor {
                 record_date: now,
                 data: 0,
+                scan: None,
             },
             &RecordDateCursor {
                 record_date: now.trunc_subsecs(3),
                 data: 0,
+                scan: None,
             },
         );
     }

@@ -12,7 +12,7 @@ use crate::cursors::RecordDateCursor;
 use crate::loaders::player_role::PlayerRoleLoader;
 use crate::loaders::player_score::PlayerScoreLoader;
 use crate::objects::records_filter::RecordsFilter;
-use crate::objects::root::get_records_connection_impl;
+use crate::objects::root::{RankScanLimits, get_records_connection_impl};
 use crate::objects::sort::UnorderedRecordSort;
 use crate::utils::records_filter::apply_filter;
 use crate::{
@@ -252,6 +252,7 @@ where
         sort,
         base_query,
         filter.as_ref(),
+        RankScanLimits::DEFAULT,
     )
     .await
 }
