@@ -86,13 +86,14 @@ pub(crate) async fn get_map_records<C: ConnectionTrait + StreamTrait>(
 ) -> GqlResult<Vec<RankedRecord>> {
     let key = map_key(map_id, event);
 
+    // A single Redis connection for the whole function: holding one while asking the pool for
+    // another lets concurrent requests take every slot and wait on each other until the pool times
+    // out.
     let mut redis_conn = redis_pool.get().await?;
     update_leaderboard(conn, &mut redis_conn, map_id, event).await?;
 
     let to_reverse = matches!(rank_sort_by, Some(SortState::Reverse));
     let record_ids: Vec<i32> = {
-        let mut redis_conn = redis_pool.get().await?;
-
         if to_reverse {
             redis_conn.zrevrange(&key, 0, 99)
         } else {
@@ -236,7 +237,9 @@ impl From<&MapRecordCursor> for ValueTuple {
     }
 }
 
-pub(crate) async fn get_map_records_connection<C: ConnectionTrait + StreamTrait>(
+pub(crate) async fn get_map_records_connection<
+    C: ConnectionTrait + StreamTrait + sea_orm::TransactionTrait,
+>(
     conn: &C,
     redis_pool: &RedisPool,
     map_id: u32,
@@ -328,11 +331,9 @@ pub(crate) async fn get_map_records_connection<C: ConnectionTrait + StreamTrait>
 
     let records = records.collect::<Vec<_>>();
 
-    let mut redis_conn = redis_pool.get().await?;
-
-    let ranks = ranks::get_ranks(
+    let ranks = ranks::get_ranks_with_pools(
         conn,
-        &mut redis_conn,
+        redis_pool,
         records.iter().map(|record| (record.map_id, record.time)),
         event,
     )

@@ -265,11 +265,9 @@ pub async fn ratings(
         (privilege::ADMIN, login)
     };
 
-    let mut redis_conn = db.redis_pool.get().await.with_api_err()?;
-
-    auth::check_auth_for(
+    auth::check_auth(
         &db.sql_conn,
-        &mut redis_conn,
+        &db.redis_pool,
         &login,
         Some(token.as_str()),
         role,

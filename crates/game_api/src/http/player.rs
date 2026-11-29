@@ -115,11 +115,9 @@ pub async fn update(
         return Err(ApiErrorKind::Unauthorized);
     }
 
-    let mut redis_conn = db.redis_pool.get().await.with_api_err()?;
-
-    let auth_result = crate::auth::check_auth_for(
+    let auth_result = crate::auth::check_auth(
         &db.sql_conn,
-        &mut redis_conn,
+        &db.redis_pool,
         &login,
         Some(token.as_str()),
         privilege::PLAYER,
