@@ -42,7 +42,7 @@ use crate::{
     utils::{
         page_input::{PaginationInput, apply_cursor_input},
         pagination_result::{PaginationResult, get_paginated},
-        records_filter::apply_filter,
+        records_filter::{apply_filter, apply_rank_filter_on_map},
     },
 };
 
@@ -264,6 +264,8 @@ pub(crate) async fn get_map_records_connection<C: ConnectionTrait + StreamTrait>
         },
     };
 
+    let mut redis_conn = redis_pool.get().await?;
+
     let mut query =
         match event.get() {
             Some((ev, ed)) => {
@@ -276,6 +278,15 @@ pub(crate) async fn get_map_records_connection<C: ConnectionTrait + StreamTrait>
                     ),
                     filter.as_ref(),
                 );
+                let base_query = apply_rank_filter_on_map(
+                    base_query,
+                    conn,
+                    &mut redis_conn,
+                    map_id,
+                    event,
+                    filter.as_ref(),
+                )
+                .await?;
 
                 match (pagination_input.get_cursor(), sort.map(|s| s.field)) {
                     (Some(MapRecordCursor::Date(_)), _)
@@ -297,6 +308,15 @@ pub(crate) async fn get_map_records_connection<C: ConnectionTrait + StreamTrait>
                     global_records::Entity::find().filter(global_records::Column::MapId.eq(map_id)),
                     filter.as_ref(),
                 );
+                let base_query = apply_rank_filter_on_map(
+                    base_query,
+                    conn,
+                    &mut redis_conn,
+                    map_id,
+                    event,
+                    filter.as_ref(),
+                )
+                .await?;
 
                 match (pagination_input.get_cursor(), sort.map(|s| s.field)) {
                     (Some(MapRecordCursor::Date(_)), _)
@@ -327,8 +347,6 @@ pub(crate) async fn get_map_records_connection<C: ConnectionTrait + StreamTrait>
     } = get_paginated(conn, query, &pagination_input).await?;
 
     let records = records.collect::<Vec<_>>();
-
-    let mut redis_conn = redis_pool.get().await?;
 
     let ranks = ranks::get_ranks(
         conn,

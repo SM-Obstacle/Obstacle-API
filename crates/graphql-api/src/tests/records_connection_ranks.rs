@@ -17,7 +17,7 @@ use deadpool_redis::redis::AsyncCommands as _;
 use entity::{maps, players, records};
 use itertools::Itertools;
 use records_lib::redis_key::map_key;
-use sea_orm::{ActiveValue::Set, ColumnTrait as _, EntityTrait, QueryFilter as _};
+use sea_orm::{ActiveValue::Set, EntityTrait};
 
 use crate::{
     config::InitError,
@@ -284,13 +284,21 @@ async fn map_ranks_with_outdated_leaderboard_time() -> anyhow::Result<()> {
         .await?;
 
         // The slowest player of the map improves to between the 1st and the 2nd, behind
-        // Redis' back: the leaderboard keeps the same size, with the old time.
+        // Redis' back, like when the update after the SQL commit gets lost: the leaderboard
+        // keeps the same size, with the old time.
         let slowest_id = PLAYERS_PER_MAP as u32;
-        records::Entity::update_many()
-            .col_expr(records::Column::Time, sea_orm::sea_query::Expr::value(1500))
-            .filter(records::Column::RecordPlayerId.eq(slowest_id))
-            .exec(&db.sql_conn)
-            .await?;
+        records::Entity::insert(records::ActiveModel {
+            record_id: Set((RECORD_AMOUNT + 1) as _),
+            map_id: Set(map_id),
+            record_player_id: Set(slowest_id),
+            flags: Set(682),
+            time: Set(1500),
+            respawn_count: Set(0),
+            record_date: Set(fixture.record_dates[0] + Duration::from_secs(60)),
+            ..Default::default()
+        })
+        .exec(&db.sql_conn)
+        .await?;
 
         let records = get_map_records(
             &db.sql_conn,
@@ -329,6 +337,58 @@ async fn map_ranks_with_outdated_leaderboard_time() -> anyhow::Result<()> {
             Some(1500.),
             "the outdated time should have been repaired"
         );
+
+        anyhow::Ok(())
+    })
+    .await
+}
+
+/// A record deleted behind Redis' back (a ban, an admin cleanup, …) must leave the leaderboard
+/// too, or everyone behind it keeps a rank too low by one.
+#[tokio::test]
+async fn map_ranks_after_deleted_record() -> anyhow::Result<()> {
+    setup();
+
+    test_env::wrap(async |db| {
+        let fixture = insert_fixture(&db).await?;
+        let map_id = fixture.map_ids[0];
+
+        // Bring the leaderboard in, exactly in sync with the database.
+        get_map_records(
+            &db.sql_conn,
+            &db.redis_pool,
+            map_id,
+            Default::default(),
+            None,
+            None,
+        )
+        .await?;
+
+        // The fastest record of the map disappears.
+        records::Entity::delete_by_id(1u32)
+            .exec(&db.sql_conn)
+            .await?;
+
+        let records = get_map_records(
+            &db.sql_conn,
+            &db.redis_pool,
+            map_id,
+            Default::default(),
+            None,
+            None,
+        )
+        .await?;
+
+        let ranked = records
+            .iter()
+            .map(|r| (r.inner.record.record_player_id, r.inner.rank))
+            .collect_vec();
+
+        // Player 2 is now first, and so on.
+        let expected = (2..=PLAYERS_PER_MAP as u32)
+            .map(|p| (p, p as i32 - 1))
+            .collect_vec();
+        assert_eq!(ranked, expected);
 
         anyhow::Ok(())
     })
