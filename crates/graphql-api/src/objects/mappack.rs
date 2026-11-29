@@ -1,4 +1,8 @@
-use async_graphql::dataloader::DataLoader;
+use async_graphql::{
+    ID,
+    connection::{self, CursorType as _},
+    dataloader::DataLoader,
+};
 use entity::{
     event, event_edition, mappack_maps, mappack_periodic_ranking, mappack_player_periodic_ranking,
     mappacks,
@@ -19,7 +23,14 @@ use sea_orm::{
 };
 
 use crate::{
-    error::GqlResult, loaders::player::PlayerLoader, objects::mappack_player::MappackPlayer,
+    cursors::{ConnectionParameters, RankCursor, query_trait::CursorPaginable as _},
+    error::{self, GqlResult},
+    loaders::player::PlayerLoader,
+    objects::mappack_player::{MappackPlayer, latest_snapshot},
+    utils::{
+        page_input::{PaginationInput, apply_cursor_input},
+        pagination_result::{PaginationResult, get_paginated},
+    },
 };
 
 /// Stores a mappack and what ManiaExchange says about it in SQL.
@@ -95,6 +106,92 @@ impl From<String> for Mappack {
     }
 }
 
+/// Filters the player scores of a leaderboard snapshot.
+fn snapshot_scores(snapshot: &mappack_periodic_ranking::Model) -> sea_orm::Condition {
+    sea_orm::Condition::all()
+        .add(mappack_player_periodic_ranking::Column::PeriodId.eq(snapshot.period_id))
+        .add(mappack_player_periodic_ranking::Column::MappackId.eq(&snapshot.mappack_id))
+}
+
+impl Mappack {
+    /// Attaches its player to each score, keeping the order of the scores.
+    async fn scores_with_players<'a>(
+        &'a self,
+        player_loader: &DataLoader<PlayerLoader>,
+        scores: Vec<mappack_player_periodic_ranking::Model>,
+    ) -> GqlResult<impl Iterator<Item = MappackPlayer<'a>>> {
+        let mut players = player_loader
+            .load_many(scores.iter().map(|score| score.player_id))
+            .await?;
+        let out = scores
+            .into_iter()
+            .map(|score| {
+                let inner = players.remove(&score.player_id).ok_or_else(|| {
+                    internal!(
+                        "player {} in mappack_player_periodic_ranking should exist",
+                        score.player_id
+                    )
+                })?;
+                Ok(MappackPlayer {
+                    inner,
+                    mappack: self,
+                    score: Some(score),
+                })
+            })
+            .collect::<GqlResult<Vec<_>>>()?;
+        Ok(out.into_iter())
+    }
+
+    /// The latest leaderboard of the mappack, paginated by `(rank, player_id)`.
+    pub(crate) async fn get_leaderboard_connection<'a, C: ConnectionTrait>(
+        &'a self,
+        conn: &C,
+        player_loader: &DataLoader<PlayerLoader>,
+        connection_parameters: ConnectionParameters<RankCursor>,
+    ) -> GqlResult<connection::Connection<ID, MappackPlayer<'a>>> {
+        let pagination_input = PaginationInput::try_from_input(connection_parameters)?;
+
+        let Some(snapshot) = latest_snapshot(conn, AnyMappackId::Id(&self.mappack_id)).await?
+        else {
+            return Ok(connection::Connection::new(false, false));
+        };
+
+        let mut query = mappack_player_periodic_ranking::Entity::find()
+            .filter(snapshot_scores(&snapshot))
+            .paginate_cursor_by((
+                mappack_player_periodic_ranking::Column::Rank,
+                mappack_player_periodic_ranking::Column::PlayerId,
+            ));
+        apply_cursor_input(&mut query, &pagination_input);
+        query.asc();
+
+        let PaginationResult {
+            mut connection,
+            iter: scores,
+        } = get_paginated(conn, query, &pagination_input).await?;
+
+        let players = self
+            .scores_with_players(player_loader, scores.collect())
+            .await?;
+        connection.edges.extend(players.map(|player| {
+            let score = player
+                .score
+                .as_ref()
+                .expect("scores_with_players always sets the score");
+            connection::Edge::new(
+                ID(RankCursor {
+                    rank: score.rank,
+                    data: score.player_id,
+                }
+                .encode_cursor()),
+                player,
+            )
+        }));
+
+        Ok(connection)
+    }
+}
+
 #[async_graphql::Object]
 impl Mappack {
     async fn nb_maps(&self, ctx: &async_graphql::Context<'_>) -> GqlResult<usize> {
@@ -145,6 +242,7 @@ impl Mappack {
         Ok(name.and_then(|m| m.mx_name))
     }
 
+    #[graphql(deprecation = "Use `leaderboardConnection` instead, which is paginated")]
     async fn leaderboard<'a>(
         &'a self,
         ctx: &async_graphql::Context<'_>,
@@ -152,43 +250,63 @@ impl Mappack {
     ) -> GqlResult<Vec<MappackPlayer<'a>>> {
         let db = ctx.data_unchecked::<Database>();
         let player_loader = ctx.data_unchecked::<DataLoader<PlayerLoader>>();
-        let Some(snapshot) = mappack_periodic_ranking::Entity::find()
-            .filter(mappack_periodic_ranking::Column::MappackId.eq(&self.mappack_id))
-            .order_by_desc(mappack_periodic_ranking::Column::PeriodId)
-            .one(&db.sql_conn)
-            .await?
+        let Some(snapshot) =
+            latest_snapshot(&db.sql_conn, AnyMappackId::Id(&self.mappack_id)).await?
         else {
             return Ok(Vec::new());
         };
         let scores = mappack_player_periodic_ranking::Entity::find()
-            .filter(
-                mappack_player_periodic_ranking::Column::PeriodId
-                    .eq(snapshot.period_id)
-                    .and(mappack_player_periodic_ranking::Column::MappackId.eq(&self.mappack_id)),
-            )
+            .filter(snapshot_scores(&snapshot))
             .order_by_asc(mappack_player_periodic_ranking::Column::Rank)
             .order_by_asc(mappack_player_periodic_ranking::Column::PlayerId)
             .limit(limit)
             .all(&db.sql_conn)
             .await?;
 
-        let mut players = player_loader
-            .load_many(scores.iter().map(|score| score.player_id))
-            .await?;
-        let out = scores
-            .into_iter()
-            .map(move |score| {
-                let player = players.remove(&score.player_id).ok_or_else(|| {
-                    internal!("player_id in mappack_player_periodic_ranking should exist")
-                });
-                player.map(|inner| MappackPlayer {
-                    inner,
-                    mappack: self,
-                })
-            })
-            .collect::<Result<_, _>>()?;
+        Ok(self
+            .scores_with_players(player_loader, scores)
+            .await?
+            .collect())
+    }
 
-        Ok(out)
+    /// The players of the latest leaderboard of the mappack, ordered by rank.
+    #[allow(clippy::too_many_arguments)]
+    async fn leaderboard_connection<'a>(
+        &'a self,
+        ctx: &async_graphql::Context<'_>,
+        #[graphql(desc = "Cursor to fetch players after (for forward pagination)")] after: Option<
+            String,
+        >,
+        #[graphql(desc = "Cursor to fetch players before (for backward pagination)")]
+        before: Option<String>,
+        #[graphql(desc = "Number of players to fetch (default: 50, max: 100)")] first: Option<i32>,
+        #[graphql(desc = "Number of players to fetch from the end (for backward pagination)")]
+        last: Option<i32>,
+    ) -> GqlResult<connection::Connection<ID, MappackPlayer<'a>>> {
+        let db = ctx.data_unchecked::<Database>();
+        let player_loader = ctx.data_unchecked::<DataLoader<PlayerLoader>>();
+
+        connection::query_with(
+            after,
+            before,
+            first,
+            last,
+            |after, before, first, last| async move {
+                self.get_leaderboard_connection(
+                    &db.sql_conn,
+                    player_loader,
+                    ConnectionParameters {
+                        after,
+                        before,
+                        first,
+                        last,
+                    },
+                )
+                .await
+            },
+        )
+        .await
+        .map_err(error::map_gql_err)
     }
 
     async fn player<'a>(
@@ -203,6 +321,7 @@ impl Mappack {
         Ok(MappackPlayer {
             inner: player.into(),
             mappack: self,
+            score: None,
         })
     }
 
