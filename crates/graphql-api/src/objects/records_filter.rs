@@ -25,17 +25,9 @@ pub struct RecordsFilter {
     pub time_lt: Option<i32>,
 
     /// Filter records with a rank strictly greater than this value.
-    ///
-    /// On a single map's records, this becomes a time bound and stays cheap. On records spanning
-    /// many maps, records are filtered as they are scanned, so very selective rank filters are
-    /// best combined with other filters.
     pub rank_gt: Option<i32>,
 
     /// Filter records with a rank strictly less than this value.
-    ///
-    /// On a single map's records, this becomes a time bound and stays cheap. On records spanning
-    /// many maps, records are filtered as they are scanned, so very selective rank filters are
-    /// best combined with other filters.
     pub rank_lt: Option<i32>,
 }
 
