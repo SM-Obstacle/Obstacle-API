@@ -284,9 +284,21 @@ impl<const MIN_ROLE: privilege::Flags> FromRequest for MPAuthGuard<MIN_ROLE> {
                 return Err(ApiErrorKind::Unauthorized);
             };
 
-            let mut redis_conn = redis_pool.get().await.with_api_err()?;
-
-            check::check_auth_for(&conn, &mut redis_conn, &login, token.as_deref(), ROLE).await?;
+            // The check runs SQL queries while holding a Redis connection, so it runs in a
+            // transaction: the SQL connection is taken before the Redis one. A request must never
+            // wait for a connection of one pool while it holds one of the other, or under load the
+            // pools wait on each other until they time out.
+            records_lib::sync::transaction_with_config(
+                &conn,
+                None,
+                Some(sea_orm::AccessMode::ReadOnly),
+                async |txn| {
+                    let mut redis_conn = redis_pool.get().await.with_api_err()?;
+                    check::check_auth_for(txn, &mut redis_conn, &login, token.as_deref(), ROLE)
+                        .await
+                },
+            )
+            .await?;
 
             Ok(MPAuthGuard { login })
         }

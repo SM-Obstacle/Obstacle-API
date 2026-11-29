@@ -237,8 +237,6 @@ where
     })
     .await?;
 
-    let mut redis_conn = redis_pool.get().await.with_api_err()?;
-
     let new = params.body.time;
     let old_time = result.old_record.map(|record| record.time);
     let has_improved = old_time.is_none_or(|old| new < old);
@@ -246,14 +244,29 @@ where
 
     // The SQL transaction is committed, so the leaderboard gets rebuilt from the database, with
     // the new record in it, before the ranks are read.
-    let ranks = ranks::get_ranks(
+    //
+    // This rebuild runs SQL queries while holding a Redis connection, so it runs in a transaction
+    // of its own: the SQL connection is taken before the Redis one. A request must never wait for
+    // a connection of one pool while it holds one of the other, or under load the requests that
+    // hold every Redis connection wait on those that hold every SQL connection, and the other way
+    // round, until the pools time out.
+    let ranks = sync::transaction_with_config(
         conn,
-        &mut redis_conn,
-        [(map.id, old), (map.id, new)],
-        params.event,
+        None,
+        Some(sea_orm::AccessMode::ReadOnly),
+        async |txn| {
+            let mut redis_conn = redis_pool.get().await.with_api_err()?;
+            ranks::get_ranks(
+                txn,
+                &mut redis_conn,
+                [(map.id, old), (map.id, new)],
+                params.event,
+            )
+            .await
+            .with_api_err()
+        },
     )
-    .await
-    .with_api_err()?;
+    .await?;
 
     let old_rank = old_time.is_some().then(|| {
         ranks[0]
