@@ -319,6 +319,7 @@ async fn default_page_date() -> anyhow::Result<()> {
                     cursor: RecordDateCursor {
                         record_date,
                         data: i as u32 + 1,
+                        scan: None,
                     }
                     .encode_cursor(),
                     rank: i as i32 + 1,
@@ -429,6 +430,7 @@ async fn default_page_date_desc() -> anyhow::Result<()> {
                     cursor: RecordDateCursor {
                         record_date,
                         data: i as u32 + 1,
+                        scan: None,
                     }
                     .encode_cursor(),
                     rank: i as i32 + 1,
@@ -673,6 +675,7 @@ async fn test_first_x_after_y_date(
                     RecordDateCursor {
                         record_date: record_dates[idx].and_utc(),
                         data: idx as u32 + 1,
+                        scan: None,
                     }
                     .into()
                 }),
@@ -703,6 +706,7 @@ async fn test_first_x_after_y_date(
                     cursor: RecordDateCursor {
                         record_date,
                         data: i as u32 + 1,
+                        scan: None,
                     }
                     .encode_cursor(),
                     rank: i as i32 + 1,
@@ -1105,6 +1109,7 @@ async fn test_last_x_before_y_date(
                     RecordDateCursor {
                         record_date: record_dates[idx].and_utc(),
                         data: idx as u32 + 1,
+                        scan: None,
                     }
                     .into()
                 }),
@@ -1131,6 +1136,7 @@ async fn test_last_x_before_y_date(
                     cursor: RecordDateCursor {
                         record_date,
                         data: i as u32 + 1,
+                        scan: None,
                     }
                     .encode_cursor(),
                     rank: i as i32 + 1,

@@ -254,6 +254,7 @@ pub(crate) async fn get_map_records_connection<
             RecordDateCursor {
                 record_date: record.record_date.and_utc(),
                 data: record.record_id,
+                scan: None,
             }
             .encode_cursor()
         },
