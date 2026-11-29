@@ -3,6 +3,7 @@ resolver = "2"
 members = [
   "crates/admin",
   "crates/admin-proto",
+  "crates/admin-server",
   "crates/compute-player-map-ranking",
   "crates/dsc_webhook",
   "crates/entity",

@@ -322,6 +322,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "admin-server"
+version = "1.8.0"
+dependencies = [
+ "actix-http",
+ "actix-web",
+ "admin-proto",
+ "anyhow",
+ "chrono",
+ "clap",
+ "deadpool-redis",
+ "dotenvy",
+ "entity",
+ "futures",
+ "itertools 0.15.0",
+ "mkenv",
+ "moka",
+ "mx-layer",
+ "rand 0.10.4",
+ "records-lib",
+ "reqwest",
+ "sea-orm",
+ "sea-orm-migration",
+ "serde",
+ "serde_json",
+ "sha256",
+ "test-env",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-actix-web",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "aead"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
