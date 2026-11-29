@@ -17,3 +17,14 @@ The API also includes a cache manager (the [`socc`](crates/socc/) package).
 ## Documentation
 
 You can find the crates documentation [here](https://sm-obstacle.github.io/Obstacle-API).
+
+## Load benchmarks
+
+The [`load`](crates/game_api/benches/load.rs) benchmark measures `/overview` and `/player/finished` under concurrency: for every scenario (same map with different players, same player on different maps, both, and the two endpoints at once), it reports the mean response time, a few percentiles, and the share of failed requests, grouped by cause. It needs the same MariaDB, Redis and `.env` as the tests:
+
+```sh
+cargo bench -p game-api -F mysql --bench load              # every scenario
+cargo bench -p game-api -F mysql --bench load -- overview  # scenarios whose name contains "overview"
+```
+
+`BENCH_SCALE`, `BENCH_CONCURRENCY` and `BENCH_JSON` adjust the request counts, cap the requests in flight, and save the results; see the benchmark's documentation. Each scenario can declare thresholds, and the benchmark exits with an error when one is exceeded.

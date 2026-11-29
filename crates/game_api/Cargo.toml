@@ -55,3 +55,8 @@ request_filter = ["dep:request_filter"]
 auth = []
 mysql = ["records-lib/mysql", "test-env/mysql"]
 postgres = ["records-lib/postgres", "test-env/postgres"]
+
+[[bench]]
+name = "load"
+harness = false
+required-features = ["mysql"]
