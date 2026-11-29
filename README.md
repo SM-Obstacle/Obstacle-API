@@ -27,4 +27,4 @@ cargo bench -p game-api -F mysql --bench load              # every scenario
 cargo bench -p game-api -F mysql --bench load -- overview  # scenarios whose name contains "overview"
 ```
 
-`BENCH_SCALE`, `BENCH_CONCURRENCY` and `BENCH_JSON` adjust the request counts, cap the requests in flight, and save the results; see the benchmark's documentation. Each scenario can declare thresholds, and the benchmark exits with an error when one is exceeded.
+Its options (`--scale`, `--concurrency`, `--json`, or the `BENCH_SCALE`, `BENCH_CONCURRENCY` and `BENCH_JSON` environment variables) adjust the request counts, cap the requests in flight, and save the results; run it with `-- --help` to list them. Each scenario can declare thresholds, and the benchmark exits with an error when one is exceeded.

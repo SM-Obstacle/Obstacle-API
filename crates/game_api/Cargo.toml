@@ -45,6 +45,7 @@ serde_json = { workspace = true }
 mx-layer = { path = "../mx-layer" }
 
 [dev-dependencies]
+clap = { version = "4.6.10", features = ["derive", "env"] }
 test-env = { path = "../test-env" }
 records-lib = { path = "../records_lib", features = ["tracing", "mock"] }
 tokio = { workspace = true, features = ["full", "test-util"] }

@@ -12,16 +12,13 @@
 //! cargo bench -p game-api -F mysql --bench load                 # every scenario
 //! cargo bench -p game-api -F mysql --bench load -- overview     # scenarios whose name contains "overview"
 //! cargo bench -p game-api -F mysql --bench load -- --list       # list the scenarios
+//! cargo bench -p game-api -F mysql --bench load -- --help       # every option
 //! ```
 //!
-//! Environment variables:
-//!
-//! * `BENCH_SCALE`: multiplier applied to every scenario's request count (default `1`).
-//! * `BENCH_CONCURRENCY`: caps the number of requests in flight (default: all of a scenario's
-//!   requests are sent at once).
-//! * `BENCH_JSON`: path of a JSON file to write the results to, to compare runs.
-//! * `RUST_LOG`: log filter, `error,tracing_actix_web=off` by default (failed requests are
-//!   reported by the benchmark itself).
+//! The request counts, the number of requests in flight and the JSON output can be set with
+//! options or environment variables (`BENCH_SCALE`, `BENCH_CONCURRENCY`, `BENCH_JSON`): see
+//! [`Args`]. `RUST_LOG` sets the log filter, `error,tracing_actix_web=off` by default (failed
+//! requests are reported by the benchmark itself).
 //!
 //! The process exits with a non-zero code when a scenario exceeds one of its [`Thresholds`].
 //!
@@ -31,6 +28,7 @@
 use std::{
     collections::HashMap,
     fmt,
+    path::PathBuf,
     process::ExitCode,
     sync::Arc,
     time::{Duration, Instant},
@@ -38,6 +36,7 @@ use std::{
 
 use actix_web::{App, HttpServer, middleware};
 use anyhow::Context as _;
+use clap::Parser;
 use deadpool_redis::redis;
 use entity::{maps, players, records};
 use futures::future::join_all;
@@ -244,7 +243,7 @@ fn distinct_maps(rng: &mut StdRng, seed: &Seed, n: usize) -> Vec<usize> {
 
 // --- Scenarios -------------------------------------------------------------------------------
 
-/// The limits a scenario must respect for one endpoint. `None` means not checked yet.
+/// The limits a scenario must respect for one endpoint. `None` means not checked.
 #[derive(Clone, Copy, Default)]
 struct Thresholds {
     /// Maximum mean response time, in milliseconds.
@@ -265,7 +264,17 @@ fn scaled(n: usize, scale: f64) -> usize {
     ((n as f64 * scale).round() as usize).max(1)
 }
 
-const NO_THRESHOLD: &[(Endpoint, Thresholds)] = &[];
+/// The thresholds of an endpoint in a scenario: no failed request, and a mean response time of at
+/// most `max_mean_ms`.
+const fn limits(endpoint: Endpoint, max_mean_ms: f64) -> (Endpoint, Thresholds) {
+    (
+        endpoint,
+        Thresholds {
+            max_mean_ms: Some(max_mean_ms),
+            max_error_pct: Some(0.),
+        },
+    )
+}
 
 const SCENARIOS: &[Scenario] = &[
     Scenario {
@@ -277,7 +286,7 @@ const SCENARIOS: &[Scenario] = &[
                 .map(|p| overview(p, Seed::HOT_MAP))
                 .collect()
         },
-        thresholds: NO_THRESHOLD,
+        thresholds: &[limits(Endpoint::Overview, 9_200.)],
     },
     Scenario {
         name: "overview/same_player",
@@ -289,7 +298,7 @@ const SCENARIOS: &[Scenario] = &[
                 .map(|m| overview(player, m))
                 .collect()
         },
-        thresholds: NO_THRESHOLD,
+        thresholds: &[limits(Endpoint::Overview, 1_800.)],
     },
     Scenario {
         name: "overview/mixed",
@@ -299,7 +308,7 @@ const SCENARIOS: &[Scenario] = &[
                 .map(|_| overview(any_player(rng), rng.random_range(0..seed.maps())))
                 .collect()
         },
-        thresholds: NO_THRESHOLD,
+        thresholds: &[limits(Endpoint::Overview, 1_700.)],
     },
     Scenario {
         name: "finished/same_map",
@@ -310,7 +319,7 @@ const SCENARIOS: &[Scenario] = &[
                 .map(|p| finished(p, Seed::HOT_MAP))
                 .collect()
         },
-        thresholds: NO_THRESHOLD,
+        thresholds: &[limits(Endpoint::Finished, 2_300.)],
     },
     Scenario {
         name: "finished/same_player",
@@ -322,7 +331,7 @@ const SCENARIOS: &[Scenario] = &[
                 .map(|m| finished(player, m))
                 .collect()
         },
-        thresholds: NO_THRESHOLD,
+        thresholds: &[limits(Endpoint::Finished, 700.)],
     },
     Scenario {
         name: "finished/mixed",
@@ -332,7 +341,7 @@ const SCENARIOS: &[Scenario] = &[
                 .map(|_| finished(any_player(rng), rng.random_range(0..seed.maps())))
                 .collect()
         },
-        thresholds: NO_THRESHOLD,
+        thresholds: &[limits(Endpoint::Finished, 700.)],
     },
     Scenario {
         name: "mixed/same_map",
@@ -350,7 +359,10 @@ const SCENARIOS: &[Scenario] = &[
             reqs.shuffle(rng);
             reqs
         },
-        thresholds: NO_THRESHOLD,
+        thresholds: &[
+            limits(Endpoint::Overview, 8_400.),
+            limits(Endpoint::Finished, 21_800.),
+        ],
     },
     Scenario {
         name: "mixed/random",
@@ -366,7 +378,10 @@ const SCENARIOS: &[Scenario] = &[
             reqs.shuffle(rng);
             reqs
         },
-        thresholds: NO_THRESHOLD,
+        thresholds: &[
+            limits(Endpoint::Overview, 1_700.),
+            limits(Endpoint::Finished, 3_300.),
+        ],
     },
 ];
 
@@ -787,63 +802,87 @@ fn to_json(results: &[ScenarioResult]) -> serde_json::Value {
     )
 }
 
-fn env_parse<T: std::str::FromStr>(name: &str) -> anyhow::Result<Option<T>>
-where
-    T::Err: std::error::Error + Send + Sync + 'static,
-{
-    match std::env::var(name) {
-        Ok(v) => Ok(Some(
-            v.parse().with_context(|| format!("invalid {name}: {v}"))?,
-        )),
-        Err(_) => Ok(None),
-    }
+/// Load benchmarks of `/overview` and `/player/finished`.
+#[derive(Parser)]
+#[command(
+    name = "load",
+    bin_name = "cargo bench -p game-api -F mysql --bench load --"
+)]
+struct Args {
+    /// Only run the scenarios whose name contains one of these strings.
+    filters: Vec<String>,
+
+    /// List the scenarios and exit.
+    #[arg(long)]
+    list: bool,
+
+    /// Multiplier applied to every scenario's request count.
+    #[arg(long, env = "BENCH_SCALE", default_value_t = 1.)]
+    scale: f64,
+
+    /// Maximum number of requests in flight. By default, all of a scenario's requests are sent at
+    /// once.
+    #[arg(long, env = "BENCH_CONCURRENCY")]
+    concurrency: Option<usize>,
+
+    /// Path of a JSON file to write the results to, to compare runs.
+    #[arg(long, env = "BENCH_JSON")]
+    json: Option<PathBuf>,
+
+    /// Drop each scenario's test database even when the scenario fails. Read by `test-env`, which
+    /// otherwise leaves it for inspection.
+    #[arg(long)]
+    force_drop_db: bool,
+
+    /// Passed by `cargo bench`.
+    #[arg(long, hide = true)]
+    bench: bool,
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<ExitCode> {
-    // Installed before `test-env` installs its own, which logs every request.
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(
-                |_| // Failed requests are already counted and grouped in the report.
-                tracing_subscriber::EnvFilter::new("error,tracing_actix_web=off"),
-            ),
-        )
-        .with_writer(std::io::stderr)
-        .try_init();
+    let args = Args::parse();
 
-    // `cargo bench` passes `--bench`; other flags are ignored too.
-    let args = std::env::args().skip(1).collect::<Vec<_>>();
-    if args.iter().any(|a| a == "--list") {
+    if args.list {
         for s in SCENARIOS {
             println!("{}: {}", s.name, s.description);
         }
         return Ok(ExitCode::SUCCESS);
     }
-    let filters = args
-        .iter()
-        .filter(|a| !a.starts_with("--"))
-        .collect::<Vec<_>>();
 
-    let scale = env_parse::<f64>("BENCH_SCALE")?.unwrap_or(1.);
-    let max_concurrency = env_parse::<usize>("BENCH_CONCURRENCY")?;
+    // Installed before `test-env` installs its own, which logs every request. Failed requests
+    // are already counted and grouped in the report.
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+                tracing_subscriber::EnvFilter::new("error,tracing_actix_web=off")
+            }),
+        )
+        .with_writer(std::io::stderr)
+        .try_init();
 
     let selected = SCENARIOS
         .iter()
-        .filter(|s| filters.is_empty() || filters.iter().any(|f| s.name.contains(f.as_str())))
+        .filter(|s| {
+            args.filters.is_empty() || args.filters.iter().any(|f| s.name.contains(f.as_str()))
+        })
         .collect::<Vec<_>>();
-    anyhow::ensure!(!selected.is_empty(), "no scenario matches {filters:?}");
+    anyhow::ensure!(
+        !selected.is_empty(),
+        "no scenario matches {:?}",
+        args.filters
+    );
 
     let mut results = Vec::new();
     for scenario in selected {
-        let result = run_scenario(scenario, scale, max_concurrency).await?;
+        let result = run_scenario(scenario, args.scale, args.concurrency).await?;
         print_result(&result, scenario.thresholds);
         results.push(result);
     }
 
-    if let Some(path) = std::env::var_os("BENCH_JSON") {
-        std::fs::write(&path, serde_json::to_string_pretty(&to_json(&results))?)
-            .with_context(|| format!("couldn't write {}", path.to_string_lossy()))?;
+    if let Some(path) = &args.json {
+        std::fs::write(path, serde_json::to_string_pretty(&to_json(&results))?)
+            .with_context(|| format!("couldn't write {}", path.display()))?;
     }
 
     let failed = results

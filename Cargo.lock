@@ -1941,6 +1941,7 @@ dependencies = [
  "async-graphql",
  "async-graphql-actix-web",
  "chrono",
+ "clap",
  "deadpool",
  "deadpool-redis",
  "dotenvy",
