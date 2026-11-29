@@ -251,6 +251,7 @@ where
         event,
         sort,
         base_query,
+        filter.as_ref(),
     )
     .await
 }

@@ -6,3 +6,4 @@ mod maps_records_connection;
 mod players_records_connection;
 mod records_amount;
 mod records_connection_ranks;
+mod records_rank_filter;

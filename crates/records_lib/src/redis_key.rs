@@ -217,6 +217,41 @@ pub fn map_key(map_id: u32, event: OptEvent<'_>) -> MapKey<'_> {
     }
 }
 
+/// The `MapSyncKey` Redis key.
+///
+/// It sits next to a map leaderboard ([`MapKey`]), and holds the state of the database the
+/// leaderboard was last built from, so that a leaderboard can be checked against the database
+/// cheaply. See [`ranks::update_leaderboards`](crate::ranks::update_leaderboards).
+pub struct MapSyncKey<'a> {
+    /// The key of the leaderboard.
+    pub map_key: MapKey<'a>,
+}
+
+/// The constructor of the `MapSyncKey` Redis key.
+pub fn map_sync_key(map_id: u32, event: OptEvent<'_>) -> MapSyncKey<'_> {
+    MapSyncKey {
+        map_key: map_key(map_id, event),
+    }
+}
+
+impl ToRedisArgs for MapSyncKey<'_> {
+    #[inline(always)]
+    fn write_redis_args<W>(&self, out: &mut W)
+    where
+        W: ?Sized + RedisWrite,
+    {
+        out.write_arg_fmt(self)
+    }
+}
+
+impl ToSingleRedisArg for MapSyncKey<'_> {}
+
+impl fmt::Display for MapSyncKey<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:sync", self.map_key)
+    }
+}
+
 /// Tiny module used to help the specialization of the [`TokenKey`] Redis key.
 pub mod token_kind {
     /// The type of the constants.

@@ -132,15 +132,9 @@ pub(crate) async fn get_records_connection_impl<C: ConnectionTrait + Transaction
     event: OptEvent<'_>,
     sort: Option<UnorderedRecordSort>,
     base_query: Select<global_records::Entity>,
+    filter: Option<&RecordsFilter>,
 ) -> GqlResult<connection::Connection<ID, RankedRecord>> {
     let pagination_input = PaginationInput::try_from_input(connection_parameters)?;
-
-    let mut query = base_query.paginate_cursor_by((
-        global_records::Column::RecordDate,
-        global_records::Column::RecordId,
-    ));
-
-    apply_cursor_input(&mut query, &pagination_input);
 
     // Record dates are ordered by desc by default
     let is_sort_asc = matches!(
@@ -150,6 +144,38 @@ pub(crate) async fn get_records_connection_impl<C: ConnectionTrait + Transaction
             order: Some(SortOrder::Descending),
         })
     );
+
+    if let Some(filter) = filter.filter(|f| f.has_rank_filter()) {
+        // The scan queries SQL between the Redis lookups, so it runs in a transaction taken
+        // before the Redis connection: a request must never wait for a connection of one pool
+        // while it holds one of the other.
+        return sync::transaction_with_config(
+            conn,
+            None,
+            Some(sea_orm::AccessMode::ReadOnly),
+            async |txn| {
+                let mut redis_conn = redis_pool.get().await?;
+                get_rank_filtered_records_connection(
+                    txn,
+                    &mut redis_conn,
+                    base_query,
+                    &pagination_input,
+                    is_sort_asc,
+                    event,
+                    filter,
+                )
+                .await
+            },
+        )
+        .await;
+    }
+
+    let mut query = base_query.paginate_cursor_by((
+        global_records::Column::RecordDate,
+        global_records::Column::RecordId,
+    ));
+
+    apply_cursor_input(&mut query, &pagination_input);
 
     if is_sort_asc {
         query.asc();
@@ -193,6 +219,168 @@ pub(crate) async fn get_records_connection_impl<C: ConnectionTrait + Transaction
     Ok(connection)
 }
 
+fn record_date_edge(
+    record: global_records::Model,
+    rank: i32,
+) -> connection::Edge<ID, RankedRecord, connection::EmptyFields> {
+    connection::Edge::new(
+        ID(RecordDateCursor {
+            record_date: record.record_date.and_utc(),
+            data: record.record_id,
+        }
+        .encode_cursor()),
+        records::RankedRecord {
+            rank,
+            record: record.into(),
+        }
+        .into(),
+    )
+}
+
+/// The size of the first batch of records scanned by a rank-filtered connection, relative to the
+/// page size. Each following batch doubles, up to [`RANK_FILTER_MAX_BATCH_SIZE`].
+const RANK_FILTER_FIRST_BATCH_FACTOR: usize = 2;
+const RANK_FILTER_MAX_BATCH_SIZE: usize = 1000;
+/// The amount of records a rank-filtered connection scans at most for a single page.
+const RANK_FILTER_MAX_SCANNED: usize = 5_000;
+
+/// Returns a page of records spanning many maps, filtered by rank.
+///
+/// Across maps, there is no single time threshold matching a rank bound: rank 10 is a different
+/// time on every map. So the records are scanned in the order of the connection, in batches
+/// that grow, their ranks are read from Redis (one pipelined round trip per batch), and only
+/// the ones within the bounds are kept, until the page is full.
+///
+/// The scan stops after [`RANK_FILTER_MAX_SCANNED`] records. The page is then returned as it
+/// is, telling that more may follow, so the client can continue from its last record. If no
+/// record at all was found by then, there is no cursor to continue from, and an error asks for
+/// narrower filters instead.
+async fn get_rank_filtered_records_connection<C: ConnectionTrait>(
+    conn: &C,
+    redis_conn: &mut RedisConnection,
+    base_query: Select<global_records::Entity>,
+    pagination_input: &PaginationInput<RecordDateCursor>,
+    is_sort_asc: bool,
+    event: OptEvent<'_>,
+    filter: &RecordsFilter,
+) -> GqlResult<connection::Connection<ID, RankedRecord>> {
+    let is_backward = matches!(pagination_input.dir, PaginationDirection::Before { .. });
+    // One more record than the page size tells whether there is a next page.
+    let wanted = pagination_input.limit + 1;
+
+    // The last record scanned so far, from which the next batch starts.
+    let mut boundary = pagination_input
+        .get_cursor()
+        .map(|cursor| RecordDateCursor {
+            record_date: cursor.record_date,
+            data: cursor.data,
+        });
+    let mut next_batch_size = Ord::min(
+        wanted * RANK_FILTER_FIRST_BATCH_FACTOR,
+        RANK_FILTER_MAX_BATCH_SIZE,
+    );
+    let mut scanned = 0;
+    let mut exhausted = false;
+    // In scan order, so reversed when paginating backward.
+    let mut matched = Vec::with_capacity(wanted);
+
+    while matched.len() < wanted {
+        if scanned >= RANK_FILTER_MAX_SCANNED {
+            break;
+        }
+        let batch_size = Ord::min(next_batch_size, RANK_FILTER_MAX_SCANNED - scanned);
+
+        let mut query = base_query.clone().paginate_cursor_by((
+            global_records::Column::RecordDate,
+            global_records::Column::RecordId,
+        ));
+        if is_sort_asc {
+            query.asc();
+        } else {
+            query.desc();
+        }
+        if is_backward {
+            query.last(batch_size as _);
+            if let Some(boundary) = &boundary {
+                query.before(boundary);
+            }
+        } else {
+            query.first(batch_size as _);
+            if let Some(boundary) = &boundary {
+                query.after(boundary);
+            }
+        }
+
+        // The rows come in the order of the connection, whatever the direction.
+        let mut rows = query.all(conn).await?;
+        scanned += rows.len();
+        if rows.len() < batch_size {
+            exhausted = true;
+        }
+        if is_backward {
+            rows.reverse();
+        }
+
+        let Some(last) = rows.last() else {
+            break;
+        };
+        boundary = Some(RecordDateCursor {
+            record_date: last.record_date.and_utc(),
+            data: last.record_id,
+        });
+
+        let ranks = ranks::get_ranks(
+            conn,
+            redis_conn,
+            rows.iter().map(|record| (record.map_id, record.time)),
+            event,
+        )
+        .await?;
+
+        matched.extend(
+            rows.into_iter()
+                .zip(ranks)
+                .filter(|(_, rank)| filter.rank_matches(*rank))
+                .take(wanted - matched.len()),
+        );
+
+        if exhausted {
+            break;
+        }
+        next_batch_size = Ord::min(batch_size * 2, RANK_FILTER_MAX_BATCH_SIZE);
+    }
+
+    let has_more = matched.len() > pagination_input.limit || !exhausted;
+
+    if matched.is_empty() && !exhausted {
+        return Err(ApiGqlError::from_gql_error(async_graphql::Error::new(
+            format!(
+                "no record matched the rank filter among the {scanned} records scanned; \
+            narrow the query with other filters (player, map, date or time)"
+            ),
+        )));
+    }
+
+    matched.truncate(pagination_input.limit);
+    if is_backward {
+        matched.reverse();
+    }
+
+    let mut connection = if is_backward {
+        connection::Connection::new(has_more, true)
+    } else {
+        connection::Connection::new(pagination_input.get_cursor().is_some(), has_more)
+    };
+
+    connection.edges.extend(
+        matched
+            .into_iter()
+            .map(|(record, rank)| record_date_edge(record, rank)),
+    );
+
+    Ok(connection)
+}
+
 pub(crate) async fn get_records_connection<C: ConnectionTrait + TransactionTrait>(
     conn: &C,
     redis_pool: &RedisPool,
@@ -210,6 +398,7 @@ pub(crate) async fn get_records_connection<C: ConnectionTrait + TransactionTrait
         event,
         sort,
         base_query,
+        filter.as_ref(),
     )
     .await
 }

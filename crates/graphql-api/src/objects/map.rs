@@ -42,7 +42,7 @@ use crate::{
     utils::{
         page_input::{PaginationInput, apply_cursor_input},
         pagination_result::{PaginationResult, get_paginated},
-        records_filter::apply_filter,
+        records_filter::{apply_filter, apply_rank_filter_on_map},
     },
 };
 
@@ -267,88 +267,122 @@ pub(crate) async fn get_map_records_connection<
         },
     };
 
-    let mut query =
-        match event.get() {
-            Some((ev, ed)) => {
-                let base_query = apply_filter(
-                    global_event_records::Entity::find().filter(
-                        global_event_records::Column::MapId
-                            .eq(map_id)
-                            .and(global_event_records::Column::EventId.eq(ev.id))
-                            .and(global_event_records::Column::EditionId.eq(ed.id)),
-                    ),
-                    filter.as_ref(),
-                );
-
-                match (pagination_input.get_cursor(), sort.map(|s| s.field)) {
-                    (Some(MapRecordCursor::Date(_)), _)
-                    | (_, Some(MapRecordSortableField::Date)) => base_query.paginate_cursor_by((
-                        global_event_records::Column::RecordDate,
-                        global_event_records::Column::RecordId,
-                    )),
-                    _ => base_query.paginate_cursor_by((
-                        global_event_records::Column::Time,
-                        global_event_records::Column::RecordDate,
-                        global_event_records::Column::RecordId,
-                    )),
-                }
-                .into_model::<records::Model>()
-            }
-
-            None => {
-                let base_query = apply_filter(
-                    global_records::Entity::find().filter(global_records::Column::MapId.eq(map_id)),
-                    filter.as_ref(),
-                );
-
-                match (pagination_input.get_cursor(), sort.map(|s| s.field)) {
-                    (Some(MapRecordCursor::Date(_)), _)
-                    | (_, Some(MapRecordSortableField::Date)) => base_query.paginate_cursor_by((
-                        global_event_records::Column::RecordDate,
-                        global_event_records::Column::RecordId,
-                    )),
-                    _ => base_query.paginate_cursor_by((
-                        global_records::Column::Time,
-                        global_records::Column::RecordDate,
-                        global_records::Column::RecordId,
-                    )),
-                }
-                .into_model::<records::Model>()
-            }
-        };
-
-    apply_cursor_input(&mut query, &pagination_input);
-
-    match sort.and_then(|s| s.order) {
-        Some(SortOrder::Descending) => query.desc(),
-        _ => query.asc(),
-    };
-
-    let PaginationResult {
-        mut connection,
-        iter: records,
-    } = get_paginated(conn, query, &pagination_input).await?;
-
-    let records = records.collect::<Vec<_>>();
-
-    let ranks = ranks::get_ranks_with_pools(
+    // The SQL connection is taken before the Redis one, which is then used for the rank
+    // thresholds of the filter and for the ranks of the page: a request must never wait for a
+    // connection of one pool while it holds one of the other.
+    sync::transaction_with_config(
         conn,
-        redis_pool,
-        records.iter().map(|record| (record.map_id, record.time)),
-        event,
-    )
-    .await?;
+        None,
+        Some(sea_orm::AccessMode::ReadOnly),
+        async |txn| {
+            let mut redis_conn = redis_pool.get().await?;
 
-    connection
-        .edges
-        .extend(records.into_iter().zip(ranks).map(|(record, rank)| {
-            connection::Edge::new(
-                ID((cursor_encoder)(&record)),
-                records::RankedRecord { rank, record }.into(),
+            let mut query =
+                match event.get() {
+                    Some((ev, ed)) => {
+                        let base_query = apply_filter(
+                            global_event_records::Entity::find().filter(
+                                global_event_records::Column::MapId
+                                    .eq(map_id)
+                                    .and(global_event_records::Column::EventId.eq(ev.id))
+                                    .and(global_event_records::Column::EditionId.eq(ed.id)),
+                            ),
+                            filter.as_ref(),
+                        );
+                        let base_query = apply_rank_filter_on_map(
+                            base_query,
+                            txn,
+                            &mut redis_conn,
+                            map_id,
+                            event,
+                            filter.as_ref(),
+                        )
+                        .await?;
+
+                        match (pagination_input.get_cursor(), sort.map(|s| s.field)) {
+                            (Some(MapRecordCursor::Date(_)), _)
+                            | (_, Some(MapRecordSortableField::Date)) => base_query
+                                .paginate_cursor_by((
+                                    global_event_records::Column::RecordDate,
+                                    global_event_records::Column::RecordId,
+                                )),
+                            _ => base_query.paginate_cursor_by((
+                                global_event_records::Column::Time,
+                                global_event_records::Column::RecordDate,
+                                global_event_records::Column::RecordId,
+                            )),
+                        }
+                        .into_model::<records::Model>()
+                    }
+
+                    None => {
+                        let base_query = apply_filter(
+                            global_records::Entity::find()
+                                .filter(global_records::Column::MapId.eq(map_id)),
+                            filter.as_ref(),
+                        );
+                        let base_query = apply_rank_filter_on_map(
+                            base_query,
+                            txn,
+                            &mut redis_conn,
+                            map_id,
+                            event,
+                            filter.as_ref(),
+                        )
+                        .await?;
+
+                        match (pagination_input.get_cursor(), sort.map(|s| s.field)) {
+                            (Some(MapRecordCursor::Date(_)), _)
+                            | (_, Some(MapRecordSortableField::Date)) => base_query
+                                .paginate_cursor_by((
+                                    global_event_records::Column::RecordDate,
+                                    global_event_records::Column::RecordId,
+                                )),
+                            _ => base_query.paginate_cursor_by((
+                                global_records::Column::Time,
+                                global_records::Column::RecordDate,
+                                global_records::Column::RecordId,
+                            )),
+                        }
+                        .into_model::<records::Model>()
+                    }
+                };
+
+            apply_cursor_input(&mut query, &pagination_input);
+
+            match sort.and_then(|s| s.order) {
+                Some(SortOrder::Descending) => query.desc(),
+                _ => query.asc(),
+            };
+
+            let PaginationResult {
+                mut connection,
+                iter: records,
+            } = get_paginated(txn, query, &pagination_input).await?;
+
+            let records = records.collect::<Vec<_>>();
+
+            let ranks = ranks::get_ranks(
+                txn,
+                &mut redis_conn,
+                records.iter().map(|record| (record.map_id, record.time)),
+                event,
             )
-        }));
+            .await?;
 
-    Ok(connection)
+            connection
+                .edges
+                .extend(records.into_iter().zip(ranks).map(|(record, rank)| {
+                    connection::Edge::new(
+                        ID((cursor_encoder)(&record)),
+                        records::RankedRecord { rank, record }.into(),
+                    )
+                }));
+
+            Ok(connection)
+        },
+    )
+    .await
 }
 
 impl Map {
