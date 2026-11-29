@@ -36,6 +36,9 @@ pub struct AppState {
     pub operations: operation::OperationRegistry,
     /// The time-to-live of a session.
     pub session_ttl: chrono::Duration,
+    /// How long the destructive operations wait before they start, so that their users can still
+    /// cancel them.
+    pub operation_grace: std::time::Duration,
 }
 
 impl AppState {
@@ -52,6 +55,7 @@ impl AppState {
             challenges: Default::default(),
             operations: Default::default(),
             session_ttl,
+            operation_grace: std::time::Duration::ZERO,
         }
     }
 }

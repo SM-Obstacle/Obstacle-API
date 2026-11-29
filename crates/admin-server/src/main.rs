@@ -116,7 +116,9 @@ async fn serve(env: Env, admin_db: sea_orm::DbConn) -> anyhow::Result<()> {
     .context("Cannot connect to the databases of the API")?;
 
     let session_ttl = chrono::Duration::seconds(env.server.session_ttl.get().into());
-    let state = web::Data::new(AppState::new(api_db, admin_db, session_ttl));
+    let mut state = AppState::new(api_db, admin_db, session_ttl);
+    state.operation_grace = Duration::from_secs(env.server.operation_grace.get().into());
+    let state = web::Data::new(state);
 
     // The expired sessions are refused anyway: this only keeps the table small.
     let purge_state = state.clone();

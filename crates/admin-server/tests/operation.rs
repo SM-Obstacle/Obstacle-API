@@ -138,3 +138,26 @@ async fn operation_ids_are_unique_per_user() -> anyhow::Result<()> {
     })
     .await
 }
+
+#[tokio::test]
+async fn an_operation_can_be_cancelled_during_its_grace() -> anyhow::Result<()> {
+    with_state(async |state| {
+        let op = state.operations.start_with_id(1, "op".into()).unwrap();
+        // Long enough to fail the test if the cancellation doesn't stop it.
+        let grace = op.grace(std::time::Duration::from_secs(60));
+        let cancel = async {
+            tokio::task::yield_now().await;
+            assert_eq!(state.operations.cancel(1, "op"), CancelOutcome::Cancelled);
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(grace, cancel)
+        })
+        .await?;
+        assert_eq!(
+            result.unwrap_err().code(),
+            admin_proto::ErrorCode::Cancelled
+        );
+        Ok(())
+    })
+    .await
+}

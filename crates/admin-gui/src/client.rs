@@ -103,6 +103,7 @@ pub async fn login(server_url: &str, key_file: &KeyFile) -> ClientResult<Session
         base: server_url.to_owned(),
         token: login.token,
         me: login.me,
+        operation_grace: std::time::Duration::from_secs(login.operation_grace_secs),
     })
 }
 
@@ -116,6 +117,8 @@ pub struct Session {
     token: String,
     /// The logged-in user.
     pub me: Me,
+    /// How long the destructive operations wait before they start, so they can still be cancelled.
+    pub operation_grace: std::time::Duration,
 }
 
 impl Session {

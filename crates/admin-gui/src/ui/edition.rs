@@ -4,6 +4,8 @@
 //! edition in one operation, which happens entirely or not at all. While it runs, the operation
 //! can be cancelled.
 
+use std::time::{Duration, Instant};
+
 use admin_proto::{
     events::{Edition, Event},
     maps::{
@@ -157,6 +159,8 @@ struct Running {
     task: Task<ClientResult<EditionMapsChanged>>,
     cancel: Option<Task<ClientResult<CancelOutcome>>>,
     note: Option<String>,
+    /// When a destructive operation really starts, after the grace the server gives to cancel it.
+    starts_at: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -254,16 +258,22 @@ impl EditionEditor {
     }
 
     /// Starts an operation on the server: `f` gets the session and the ID of the operation.
+    ///
+    /// A `destructive` operation waits a little on the server before it starts, so that the user
+    /// can still cancel it: a countdown is shown meanwhile.
     fn start<F>(
         &mut self,
         spawner: &Spawner,
         session: &Session,
         label: &'static str,
+        destructive: bool,
         f: impl FnOnce(Session, String) -> F,
     ) where
         F: Future<Output = ClientResult<EditionMapsChanged>> + Send + 'static,
     {
         let op_id = new_operation_id();
+        let starts_at = (destructive && !session.operation_grace.is_zero())
+            .then(|| Instant::now() + session.operation_grace);
         let task = spawner.spawn(f(session.clone(), op_id.clone()));
         self.error = None;
         self.notice = None;
@@ -275,6 +285,7 @@ impl EditionEditor {
             task,
             cancel: None,
             note: None,
+            starts_at,
         });
     }
 
@@ -428,11 +439,17 @@ impl EditionEditor {
                 && let Ok(maps) = inputs.clone()
             {
                 let (handle, id) = (self.handle.clone(), self.edition.id);
-                self.start(spawner, session, "Saving", |session, op| async move {
-                    session
-                        .set_edition_maps(&op, &handle, id, &SetEditionMaps { maps })
-                        .await
-                });
+                self.start(
+                    spawner,
+                    session,
+                    "Saving",
+                    false,
+                    |session, op| async move {
+                        session
+                            .set_edition_maps(&op, &handle, id, &SetEditionMaps { maps })
+                            .await
+                    },
+                );
             }
             if ui
                 .add_enabled(self.dirty && !busy, egui::Button::new("↺ Revert"))
@@ -468,8 +485,25 @@ impl EditionEditor {
 
             if let Some(running) = &mut self.running {
                 ui.separator();
-                ui.spinner();
-                ui.label(format!("{}…", running.label));
+                let left = running
+                    .starts_at
+                    .map(|at| at.saturating_duration_since(Instant::now()))
+                    .filter(|left| !left.is_zero() && running.cancel.is_none());
+                match left {
+                    Some(left) => {
+                        ui.label(format!(
+                            "{} in {} s…",
+                            running.label,
+                            left.as_secs_f32().ceil()
+                        ));
+                        ui.ctx()
+                            .request_repaint_after(left.min(Duration::from_millis(250)));
+                    }
+                    None => {
+                        ui.spinner();
+                        ui.label(format!("{}…", running.label));
+                    }
+                }
                 if ui
                     .add_enabled(running.cancel.is_none(), egui::Button::new("Cancel"))
                     .on_hover_text("Stop the operation: nothing will be changed")
@@ -510,11 +544,17 @@ impl EditionEditor {
                         && let Ok(mx_id) = mx_id
                     {
                         let (handle, id) = (self.handle.clone(), self.edition.id);
-                        self.start(spawner, session, "Importing", |session, op| async move {
-                            session
-                                .import_mx_mappack(&op, &handle, id, &ImportMxMappack { mx_id })
-                                .await
-                        });
+                        self.start(
+                            spawner,
+                            session,
+                            "Importing",
+                            true,
+                            |session, op| async move {
+                                session
+                                    .import_mx_mappack(&op, &handle, id, &ImportMxMappack { mx_id })
+                                    .await
+                            },
+                        );
                     }
                     if ui.button("Keep the maps").clicked() {
                         self.confirm = None;
@@ -529,9 +569,15 @@ impl EditionEditor {
                     );
                     if ui.button("Remove all").clicked() {
                         let (handle, id) = (self.handle.clone(), self.edition.id);
-                        self.start(spawner, session, "Removing", |session, op| async move {
-                            session.clear_edition_maps(&op, &handle, id).await
-                        });
+                        self.start(
+                            spawner,
+                            session,
+                            "Removing",
+                            true,
+                            |session, op| async move {
+                                session.clear_edition_maps(&op, &handle, id).await
+                            },
+                        );
                     }
                     if ui.button("Keep the maps").clicked() {
                         self.confirm = None;

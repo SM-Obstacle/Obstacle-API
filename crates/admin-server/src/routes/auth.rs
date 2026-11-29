@@ -31,6 +31,7 @@ async fn login(
         token: session.token,
         expires_at: session.expires_at,
         me: me_of(&session.user),
+        operation_grace_secs: state.operation_grace.as_secs(),
     }))
 }
 

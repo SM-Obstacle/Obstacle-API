@@ -61,6 +61,19 @@ mkenv::make_config! {
             description: "The time-to-live of a session on the administration server, in seconds",
             default_val_fmt: "12 hours",
         },
+
+        /// How long the destructive operations wait before they start.
+        pub operation_grace: {
+            var_name: "ADMIN_OPERATION_GRACE",
+            layers: [
+                parsed_from_str<u32>(),
+                or_default_val(|| 3),
+            ],
+            description: "How long the destructive operations (importing an MX mappack, removing \
+                all the maps of an edition) wait before they start, in seconds, so that their \
+                users can still cancel them. 0 disables it",
+            default_val_fmt: "3",
+        },
     }
 }
 

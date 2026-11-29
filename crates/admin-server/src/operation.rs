@@ -22,6 +22,7 @@
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use actix_web::HttpRequest;
@@ -152,6 +153,21 @@ impl Operation {
             () = self.token.cancelled() => Err(ServerError::cancelled()),
             result = f => result,
         }
+    }
+
+    /// Waits for the delay, unless the operation is cancelled meanwhile.
+    ///
+    /// The destructive operations wait a little before they start, so that their users can still
+    /// change their mind. Nothing is held while waiting: no transaction, no connection.
+    pub async fn grace(&self, delay: Duration) -> ServerResult<()> {
+        if delay.is_zero() {
+            return Ok(());
+        }
+        self.cancellable(async {
+            tokio::time::sleep(delay).await;
+            Ok(())
+        })
+        .await
     }
 
     /// Marks the operation as committing, unless it was cancelled.

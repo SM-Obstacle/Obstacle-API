@@ -67,6 +67,10 @@ pub struct LoginResponse {
     pub expires_at: DateTime<Utc>,
     /// Who logged in.
     pub me: Me,
+    /// How long the destructive operations wait before they start, in seconds, so that the
+    /// client can show how long is left to cancel them.
+    #[serde(default)]
+    pub operation_grace_secs: u64,
 }
 
 /// The response of `GET /auth/me`: the user of the session.

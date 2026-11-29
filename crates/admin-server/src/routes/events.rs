@@ -91,11 +91,15 @@ async fn list_maps(
 }
 
 /// Replaces the maps of an edition, and returns them.
+///
+/// With `grace`, the operation first waits for [`AppState::operation_grace`], so that the user can
+/// still cancel it.
 async fn replace_maps(
     state: &AppState,
     session: &Session,
     req: &HttpRequest,
     (handle, id): (String, u32),
+    grace: bool,
     fetch: impl AsyncFnOnce(
         &entity::event_edition::Model,
     ) -> ServerResult<(
@@ -108,6 +112,9 @@ async fn replace_maps(
     let conn = &state.api_db.sql_conn;
 
     let (event, edition) = events::find_edition(conn, &handle, id).await?;
+    if grace {
+        op.grace(state.operation_grace).await?;
+    }
     // ManiaExchange is asked before the transaction starts, so that it isn't held open while
     // waiting for MX.
     let (inputs, mx_maps) = op.cancellable(fetch(&edition)).await?;
@@ -142,11 +149,18 @@ async fn set_maps(
     web::Json(body): web::Json<SetEditionMaps>,
 ) -> ServerResult<web::Json<EditionMapsChanged>> {
     let mx = state.mx.clone();
-    replace_maps(&state, &session, &req, path.into_inner(), async |_| {
-        let mx_maps =
-            edition_maps::fetch_mx_maps(&mx, &edition_maps::mx_ids_of(&body.maps)).await?;
-        Ok((body.maps, mx_maps))
-    })
+    replace_maps(
+        &state,
+        &session,
+        &req,
+        path.into_inner(),
+        false,
+        async |_| {
+            let mx_maps =
+                edition_maps::fetch_mx_maps(&mx, &edition_maps::mx_ids_of(&body.maps)).await?;
+            Ok((body.maps, mx_maps))
+        },
+    )
     .await
 }
 
@@ -158,10 +172,17 @@ async fn import_mx(
     web::Json(body): web::Json<ImportMxMappack>,
 ) -> ServerResult<web::Json<EditionMapsChanged>> {
     let mx = state.mx.clone();
-    replace_maps(&state, &session, &req, path.into_inner(), async |edition| {
-        let tracks = edition_maps::fetch_mx_mappack(&mx, edition, body.mx_id).await?;
-        Ok(edition_maps::inputs_of_mappack(tracks))
-    })
+    replace_maps(
+        &state,
+        &session,
+        &req,
+        path.into_inner(),
+        true,
+        async |edition| {
+            let tracks = edition_maps::fetch_mx_mappack(&mx, edition, body.mx_id).await?;
+            Ok(edition_maps::inputs_of_mappack(tracks))
+        },
+    )
     .await
 }
 
@@ -171,8 +192,13 @@ async fn clear_maps(
     req: HttpRequest,
     path: web::Path<(String, u32)>,
 ) -> ServerResult<web::Json<EditionMapsChanged>> {
-    replace_maps(&state, &session, &req, path.into_inner(), async |_| {
-        Ok((Vec::new(), edition_maps::MxMaps::new()))
-    })
+    replace_maps(
+        &state,
+        &session,
+        &req,
+        path.into_inner(),
+        true,
+        async |_| Ok((Vec::new(), edition_maps::MxMaps::new())),
+    )
     .await
 }
