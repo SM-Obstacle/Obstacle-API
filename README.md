@@ -14,6 +14,24 @@ The Obstacle Records API uses 2 databases to manage the records. MySQL (more spe
 
 The API also includes a cache manager (the [`socc`](crates/socc/) package).
 
+## Administration server
+
+The [`admin-server`](crates/admin-server/) package is a separate server exposing business routes to administrate the API (create an event, set the maps of an edition, ...), for a graphical client. The routes, and the types they take and return, are listed in [`admin-proto`](crates/admin-proto/src/routes.rs), which the server and its clients share.
+
+- **Login**: each user has an Ed25519 key pair. The server only knows the public key; the private key is in a key file given to the client, which signs a one-time challenge of the server to open a session (a bearer token).
+- **Permissions**: each user has a role (`admin` or `organizer`), which grants permissions; each route requires a permission.
+- **Operations**: every change happens entirely or not at all. Its SQL changes run in a transaction, and its Redis changes are staged in temporary keys, swapped in at the end. It can be cancelled (`POST /operations/{id}/cancel`, with the ID the client put in the `Obstacle-Operation-Id` header) until it starts committing. A failure or a cancellation leaves the databases as they were.
+
+The users and their sessions are in a database of its own, set with `ADMIN_DATABASE_URL` (a path to a file containing the URL in release builds, like `DATABASE_URL`), and migrated when the server starts. It also needs the databases of the API (`DATABASE_URL`, `REDIS_URL`). The first admin is created from the command line, which writes their key file:
+
+```sh
+admin-server user create alice --role admin --out alice.json
+admin-server user list
+admin-server serve   # the default; listens on ADMIN_SERVER_PORT (3100)
+```
+
+The tests need the same MariaDB, Redis and `.env` as the other tests: `cargo test -p admin-server -F mysql`.
+
 ## Documentation
 
 You can find the crates documentation [here](https://sm-obstacle.github.io/Obstacle-API).
