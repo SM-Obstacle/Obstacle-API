@@ -86,11 +86,15 @@ impl LoginScreen {
             });
 
             let width = 520.0f32.min(ui.available_width());
-            ui.allocate_ui_with_layout(
-                egui::vec2(width, 0.0),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| self.form(ui, spawner),
-            );
+            ui.horizontal(|ui| {
+                // Centers the form under the title.
+                ui.add_space((ui.available_width() - width).max(0.0) / 2.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(width, 0.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| self.form(ui, spawner),
+                );
+            });
         });
         None
     }

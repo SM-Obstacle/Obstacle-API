@@ -281,8 +281,11 @@ impl MainScreen {
                                         h == &event.handle && *id == edition.id
                                     });
                                     let label = format!(
-                                        "#{} {} ({} maps)",
-                                        edition.id, edition.name, edition.map_count
+                                        "#{} {} ({} map{})",
+                                        edition.id,
+                                        edition.name,
+                                        edition.map_count,
+                                        if edition.map_count == 1 { "" } else { "s" }
                                     );
                                     if ui.selectable_label(is_selected, label).clicked() {
                                         open = Some((event.handle.clone(), edition.clone()));

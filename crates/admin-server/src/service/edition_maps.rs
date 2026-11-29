@@ -14,7 +14,9 @@ use records_lib::{
 };
 use sea_orm::{
     ActiveValue::{NotSet, Set},
-    ColumnTrait as _, ConnectionTrait, EntityTrait as _, QueryFilter as _, QueryOrder as _,
+    ColumnTrait as _, ConnectionTrait, EntityTrait as _, ExprTrait as _, QueryFilter as _,
+    QueryOrder as _,
+    prelude::Expr,
 };
 
 use crate::{
@@ -81,7 +83,7 @@ pub async fn fetch_mx_mappack(
         })
 }
 
-/// Returns the maps of the edition, by category then in order.
+/// Returns the maps of the edition, by category then in order, the maps without category last.
 pub async fn list<C: ConnectionTrait>(
     conn: &C,
     event: &event::Model,
@@ -90,6 +92,8 @@ pub async fn list<C: ConnectionTrait>(
     let rows = event_edition_maps::Entity::find()
         .filter(event_edition_maps::Column::EventId.eq(event.id))
         .filter(event_edition_maps::Column::EditionId.eq(edition.id))
+        // MariaDB sorts NULL first: the maps without category would come before the others.
+        .order_by_asc(Expr::col(event_edition_maps::Column::CategoryId).is_null())
         .order_by_asc(event_edition_maps::Column::CategoryId)
         .order_by_asc(event_edition_maps::Column::Order)
         .all(conn)

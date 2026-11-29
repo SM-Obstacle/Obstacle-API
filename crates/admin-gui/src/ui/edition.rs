@@ -707,7 +707,7 @@ fn row_ui(
         });
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.small_button("✕").on_hover_text("Remove").clicked() {
+            if ui.small_button("🗑").on_hover_text("Remove").clicked() {
                 *action = Some(RowAction::Remove(i));
             }
             if ui
