@@ -296,6 +296,46 @@ where
     }
 }
 
+/// A cursor over items ordered by an integer rank, ties broken by an ID.
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RankCursor<T = u32> {
+    pub rank: u32,
+    pub data: T,
+}
+
+impl<T> CursorType for RankCursor<T>
+where
+    T: serde::Serialize + for<'de> serde::Deserialize<'de>,
+{
+    type Error = CursorDecodeError;
+
+    fn decode_cursor(s: &str) -> Result<Self, Self::Error> {
+        decode_cursor("rank", s)
+    }
+
+    fn encode_cursor(&self) -> String {
+        encode_cursor("rank", self)
+    }
+}
+
+impl<T> IntoExprTuple for &RankCursor<T>
+where
+    T: Into<SimpleExpr> + Clone,
+{
+    fn into_expr_tuple(self) -> ExprTuple {
+        (self.rank, self.data.clone()).into_expr_tuple()
+    }
+}
+
+impl<T> From<&RankCursor<T>> for ValueTuple
+where
+    T: Into<Value> + Clone,
+{
+    fn from(value: &RankCursor<T>) -> Self {
+        (value.rank, value.data.clone()).into_value_tuple()
+    }
+}
+
 pub struct ConnectionParameters<C = ID> {
     pub before: Option<C>,
     pub after: Option<C>,
@@ -431,6 +471,36 @@ mod tests {
     fn decode_text_cursor_errors() {
         setup();
         test_decode_cursor_errors::<TextCursor>();
+    }
+
+    #[test]
+    fn decode_rank_only_cursor_errors() {
+        setup();
+        test_decode_cursor_errors::<super::RankCursor>();
+    }
+
+    #[test]
+    fn rank_only_cursor_round_trip() {
+        setup();
+        test_encode_cursor(
+            &super::RankCursor { rank: 3, data: 42 },
+            r#"rank:{"rank":3,"data":42}"#,
+        );
+        test_cursor_round_trip(
+            &super::RankCursor { rank: 7, data: 9 },
+            &super::RankCursor { rank: 7, data: 9 },
+        );
+        // A records rank cursor must not be accepted as a leaderboard cursor
+        let other = RecordRankCursor {
+            record_date: Utc::now(),
+            time: 1,
+            data: 1,
+        }
+        .encode_cursor();
+        assert_eq!(
+            super::RankCursor::<u32>::decode_cursor(&other).map_err(|e| e.kind),
+            Err(CursorDecodeErrorKind::InvalidPrefix)
+        );
     }
 
     #[test]
