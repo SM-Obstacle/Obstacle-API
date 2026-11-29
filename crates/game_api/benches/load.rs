@@ -566,8 +566,20 @@ struct ScenarioResult {
     wall: Duration,
     concurrency: usize,
     stats: Vec<Stats>,
+    /// The thresholds checked.
+    thresholds: Vec<(Endpoint, Thresholds)>,
     /// Threshold violations, as messages.
     violations: Vec<String>,
+}
+
+impl ScenarioResult {
+    fn thresholds_of(&self, endpoint: Endpoint) -> Thresholds {
+        self.thresholds
+            .iter()
+            .find(|(e, _)| *e == endpoint)
+            .map(|(_, t)| *t)
+            .unwrap_or_default()
+    }
 }
 
 // --- Runner ----------------------------------------------------------------------------------
@@ -625,6 +637,7 @@ async fn warm_up(client: &reqwest::Client, base: &str, n: usize) {
 
 async fn run_scenario(
     scenario: &Scenario,
+    thresholds: Vec<(Endpoint, Thresholds)>,
     scale: f64,
     max_concurrency: Option<usize>,
 ) -> anyhow::Result<ScenarioResult> {
@@ -688,7 +701,7 @@ async fn run_scenario(
         stats.sort_by_key(|s| s.endpoint);
 
         let mut violations = Vec::new();
-        for (endpoint, thresholds) in scenario.thresholds {
+        for (endpoint, thresholds) in &thresholds {
             let Some(stats) = stats.iter().find(|s| s.endpoint == *endpoint) else {
                 continue;
             };
@@ -715,13 +728,21 @@ async fn run_scenario(
             wall,
             concurrency,
             stats,
+            thresholds,
             violations,
         })
     })
     .await
 }
 
-fn print_result(result: &ScenarioResult, thresholds: &[(Endpoint, Thresholds)]) {
+fn fmt_threshold(v: Option<f64>, unit: &str) -> String {
+    match v {
+        Some(v) => format!("{v}{unit}"),
+        None => "-".to_owned(),
+    }
+}
+
+fn print_result(result: &ScenarioResult) {
     let total = result.stats.iter().map(|s| s.count).sum::<usize>();
     eprintln!(
         "  {total} requests, {} in flight at most, in {:.2?} ({:.0} req/s)",
@@ -734,15 +755,7 @@ fn print_result(result: &ScenarioResult, thresholds: &[(Endpoint, Thresholds)]) 
         "endpoint", "count", "failed", "mean", "p50", "p95", "p99", "max"
     );
     for s in &result.stats {
-        let threshold = thresholds
-            .iter()
-            .find(|(e, _)| *e == s.endpoint)
-            .map(|(_, t)| *t)
-            .unwrap_or_default();
-        let fmt_opt = |v: Option<f64>, unit: &str| match v {
-            Some(v) => format!("{v}{unit}"),
-            None => "-".to_owned(),
-        };
+        let threshold = result.thresholds_of(s.endpoint);
         eprintln!(
             "  {:<17} {:>6} {:>7.2}% {:>7.1}ms {:>7.1}ms {:>7.1}ms {:>7.1}ms {:>7.1}ms  {} / {}",
             s.endpoint.path(),
@@ -753,8 +766,8 @@ fn print_result(result: &ScenarioResult, thresholds: &[(Endpoint, Thresholds)]) 
             s.p95_ms,
             s.p99_ms,
             s.max_ms,
-            fmt_opt(threshold.max_mean_ms, "ms"),
-            fmt_opt(threshold.max_error_pct, "%"),
+            fmt_threshold(threshold.max_mean_ms, "ms"),
+            fmt_threshold(threshold.max_error_pct, "%"),
         );
         for (failure, n) in s.failures.iter().take(5) {
             eprintln!("      {n:>5} × {failure}");
@@ -769,6 +782,54 @@ fn print_result(result: &ScenarioResult, thresholds: &[(Endpoint, Thresholds)]) 
     for violation in &result.violations {
         eprintln!("  ✗ threshold exceeded: {violation}");
     }
+}
+
+/// A Markdown report of the results, for instance for the summary of a GitHub Actions job.
+fn to_markdown(results: &[ScenarioResult]) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::from(
+        "## Load benchmarks\n\n\
+        | Scenario | Endpoint | Requests | Failed | Mean | p95 | Max | Max mean | Max failed | |\n\
+        |---|---|--:|--:|--:|--:|--:|--:|--:|---|\n",
+    );
+    for r in results {
+        for s in &r.stats {
+            let t = r.thresholds_of(s.endpoint);
+            let over = t.max_mean_ms.is_some_and(|max| s.mean_ms > max)
+                || t.max_error_pct.is_some_and(|max| s.error_pct() > max);
+            let _ = writeln!(
+                out,
+                "| {} | `{}` | {} | {:.2} % | {:.0} ms | {:.0} ms | {:.0} ms | {} | {} | {} |",
+                r.name,
+                s.endpoint.path(),
+                s.count,
+                s.error_pct(),
+                s.mean_ms,
+                s.p95_ms,
+                s.max_ms,
+                fmt_threshold(t.max_mean_ms, " ms"),
+                fmt_threshold(t.max_error_pct, " %"),
+                if over { "❌" } else { "✅" },
+            );
+        }
+    }
+
+    let failures = results
+        .iter()
+        .flat_map(|r| r.stats.iter().map(move |s| (r.name, s)))
+        .filter(|(_, s)| !s.failures.is_empty())
+        .collect::<Vec<_>>();
+    if !failures.is_empty() {
+        out.push_str("\n### Failures\n\n");
+        for (name, s) in failures {
+            for (failure, n) in s.failures.iter().take(5) {
+                let _ = writeln!(out, "- {name}, `{}`: {n} × {failure}", s.endpoint.path());
+            }
+        }
+    }
+
+    out
 }
 
 fn to_json(results: &[ScenarioResult]) -> serde_json::Value {
@@ -829,6 +890,16 @@ struct Args {
     #[arg(long, env = "BENCH_JSON")]
     json: Option<PathBuf>,
 
+    /// Path of a file to append a Markdown report of the results to, like the
+    /// `$GITHUB_STEP_SUMMARY` of a GitHub Actions job.
+    #[arg(long)]
+    markdown: Option<PathBuf>,
+
+    /// Only check the failure thresholds, not the mean response times. The time thresholds were
+    /// measured on one machine, and don't apply to another one, like a CI runner.
+    #[arg(long)]
+    no_time_thresholds: bool,
+
     /// Drop each scenario's test database even when the scenario fails. Read by `test-env`, which
     /// otherwise leaves it for inspection.
     #[arg(long)]
@@ -875,13 +946,35 @@ async fn main() -> anyhow::Result<ExitCode> {
 
     let mut results = Vec::new();
     for scenario in selected {
-        let result = run_scenario(scenario, args.scale, args.concurrency).await?;
-        print_result(&result, scenario.thresholds);
+        let thresholds = scenario
+            .thresholds
+            .iter()
+            .map(|&(endpoint, t)| {
+                let t = Thresholds {
+                    max_mean_ms: t.max_mean_ms.filter(|_| !args.no_time_thresholds),
+                    ..t
+                };
+                (endpoint, t)
+            })
+            .collect();
+        let result = run_scenario(scenario, thresholds, args.scale, args.concurrency).await?;
+        print_result(&result);
         results.push(result);
     }
 
     if let Some(path) = &args.json {
         std::fs::write(path, serde_json::to_string_pretty(&to_json(&results))?)
+            .with_context(|| format!("couldn't write {}", path.display()))?;
+    }
+
+    if let Some(path) = &args.markdown {
+        use std::io::Write as _;
+
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .and_then(|mut file| file.write_all(to_markdown(&results).as_bytes()))
             .with_context(|| format!("couldn't write {}", path.display()))?;
     }
 

@@ -54,6 +54,59 @@ jobs:
           RECORDS_API_SESSION_KEY: ${{ secrets.RECORDS_API_SESSION_KEY }}
         run: RUST_BACKTRACE=1 cargo test -F mysql
 
+  bench:
+    name: Load benchmarks
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Setup MariaDB
+        uses: ankane/setup-mariadb@v1
+        with:
+          database: master_db
+          mariadb-version: 11.8
+
+      - name: Setup Redis
+        uses: shogo82148/actions-setup-redis@v1
+        with:
+          redis-version: 7.2.5
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Initialize MariaDB
+        run: |
+          sudo mariadb -e "DROP USER '$USER'@'localhost'";
+          sudo mariadb -e "CREATE USER 'api'@'localhost' IDENTIFIED BY '${{ secrets.MARIADB_PW }}'";
+          sudo mariadb -e "GRANT ALL PRIVILEGES ON *.* TO 'api'@'localhost'";
+          sudo mariadb -e "FLUSH PRIVILEGES";
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@1.98.1
+
+      - name: Configure cache
+        uses: Swatinem/rust-cache@v2
+
+      # The mean time thresholds were measured on a developer machine and don't apply to the
+      # runner: only failed requests fail the job. The times are reported in the job summary.
+      - name: Run load benchmarks
+        env:
+          DATABASE_URL: mysql://api:${{ secrets.MARIADB_PW }}@localhost:3306/master_db
+          REDIS_URL: redis://localhost:6379
+          GQL_API_CURSOR_SECRET_KEY: ${{ secrets.GQL_API_CURSOR_SECRET_KEY }}
+          RECORDS_API_SESSION_KEY: ${{ secrets.RECORDS_API_SESSION_KEY }}
+        run: >-
+          cargo bench -p game-api -F mysql --bench load --
+          --no-time-thresholds --force-drop-db
+          --json "$GITHUB_WORKSPACE/bench.json" --markdown "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: load-benchmarks
+          path: bench.json
+          if-no-files-found: ignore
+
   lint:
     name: Lint
     runs-on: ubuntu-latest
