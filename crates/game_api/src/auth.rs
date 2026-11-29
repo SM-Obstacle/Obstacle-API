@@ -52,15 +52,15 @@
 pub mod gen_token;
 
 mod check;
-pub use check::check_auth_for;
+pub use check::check_auth;
 
 use records_lib::pool::clone_dbconn;
 use records_lib::{Database, RedisPool};
 
 use crate::AccessTokenErr;
+use crate::internal;
 use crate::utils::{ApiStatus, get_api_status};
 use crate::{ApiErrorKind, RecordsResult};
-use crate::{RecordsResultExt as _, internal};
 use actix_web::dev::Payload;
 use actix_web::{FromRequest, HttpRequest};
 use chrono::{DateTime, Utc};
@@ -284,9 +284,7 @@ impl<const MIN_ROLE: privilege::Flags> FromRequest for MPAuthGuard<MIN_ROLE> {
                 return Err(ApiErrorKind::Unauthorized);
             };
 
-            let mut redis_conn = redis_pool.get().await.with_api_err()?;
-
-            check::check_auth_for(&conn, &mut redis_conn, &login, token.as_deref(), ROLE).await?;
+            check::check_auth(&conn, &redis_pool, &login, token.as_deref(), ROLE).await?;
 
             Ok(MPAuthGuard { login })
         }

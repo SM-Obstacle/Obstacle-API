@@ -146,15 +146,26 @@ pub(crate) async fn get_records_connection_impl<C: ConnectionTrait + Transaction
     );
 
     if let Some(filter) = filter.filter(|f| f.has_rank_filter()) {
-        let mut redis_conn = redis_pool.get().await?;
-        return get_rank_filtered_records_connection(
+        // The scan queries SQL between the Redis lookups, so it runs in a transaction taken
+        // before the Redis connection: a request must never wait for a connection of one pool
+        // while it holds one of the other.
+        return sync::transaction_with_config(
             conn,
-            &mut redis_conn,
-            base_query,
-            &pagination_input,
-            is_sort_asc,
-            event,
-            filter,
+            None,
+            Some(sea_orm::AccessMode::ReadOnly),
+            async |txn| {
+                let mut redis_conn = redis_pool.get().await?;
+                get_rank_filtered_records_connection(
+                    txn,
+                    &mut redis_conn,
+                    base_query,
+                    &pagination_input,
+                    is_sort_asc,
+                    event,
+                    filter,
+                )
+                .await
+            },
         )
         .await;
     }
@@ -180,11 +191,9 @@ pub(crate) async fn get_records_connection_impl<C: ConnectionTrait + Transaction
 
     let records = records.collect::<Vec<_>>();
 
-    let mut redis_conn = redis_pool.get().await?;
-
-    let ranks = ranks::get_ranks(
+    let ranks = ranks::get_ranks_with_pools(
         conn,
-        &mut redis_conn,
+        redis_pool,
         records.iter().map(|record| (record.map_id, record.time)),
         event,
     )
@@ -569,7 +578,6 @@ impl QueryRoot {
         sort: Option<PlayerMapRankingSort>,
     ) -> GqlResult<connection::Connection<ID, PlayerWithScore>> {
         let db = ctx.data_unchecked::<Database>();
-        let mut redis_conn = db.redis_pool.get().await?;
 
         connection::query_with(
             after,
@@ -587,7 +595,18 @@ impl QueryRoot {
                 .with_sort(sort)
                 .build(player_ranking());
 
-                get_players_connection(&db.sql_conn, &mut redis_conn, input).await
+                // The SQL connection is taken before the Redis one: a request must never wait
+                // for a connection of one pool while it holds one of the other.
+                sync::transaction_with_config(
+                    &db.sql_conn,
+                    None,
+                    Some(sea_orm::AccessMode::ReadOnly),
+                    async |txn| {
+                        let mut redis_conn = db.redis_pool.get().await?;
+                        get_players_connection(txn, &mut redis_conn, input).await
+                    },
+                )
+                .await
             },
         )
         .await
@@ -606,7 +625,6 @@ impl QueryRoot {
         sort: Option<PlayerMapRankingSort>,
     ) -> GqlResult<connection::Connection<ID, MapWithScore>> {
         let db = ctx.data_unchecked::<Database>();
-        let mut redis_conn = db.redis_pool.get().await?;
 
         connection::query_with(
             after,
@@ -624,7 +642,18 @@ impl QueryRoot {
                 .with_sort(sort)
                 .build(map_ranking());
 
-                get_maps_connection(&db.sql_conn, &mut redis_conn, input).await
+                // The SQL connection is taken before the Redis one: a request must never wait
+                // for a connection of one pool while it holds one of the other.
+                sync::transaction_with_config(
+                    &db.sql_conn,
+                    None,
+                    Some(sea_orm::AccessMode::ReadOnly),
+                    async |txn| {
+                        let mut redis_conn = db.redis_pool.get().await?;
+                        get_maps_connection(txn, &mut redis_conn, input).await
+                    },
+                )
+                .await
             },
         )
         .await

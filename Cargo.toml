@@ -58,3 +58,9 @@ sea-orm = { version = "2.0.4", features = [
 serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
 simple-mermaid = "0.2.0"
 prettytable = { version = "0.10.0", default-features = false }
+
+# The benchmarks read their configuration like the tests do: from the `.env` file, with values
+# instead of paths to secret files (see the `cfg(debug_assertions)` environments). The code is
+# still optimized as in release.
+[profile.bench]
+debug-assertions = true

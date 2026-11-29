@@ -8,7 +8,10 @@ use sea_orm::{
     prelude::Expr,
 };
 
-use crate::{RedisPool, error::RecordsResult, opt_event::OptEvent, ranks, redis_key::map_key};
+use crate::{
+    RedisConnection, RedisPool, error::RecordsResult, opt_event::OptEvent, ranks,
+    redis_key::map_key,
+};
 
 /// The type returned by the [`compet_rank_by_key`](CompetRankingByKeyIter::compet_rank_by_key)
 /// method.
@@ -133,9 +136,13 @@ pub struct Row {
 }
 
 /// Gets the leaderboard of a map and extends it to the provided vec.
+///
+/// The Redis connection is held during the SQL queries. To keep the SQL and Redis pools from
+/// waiting on each other under load, `conn` should be a connection the caller already holds,
+/// like a transaction, rather than the pool itself.
 pub async fn leaderboard_into<C: ConnectionTrait + StreamTrait>(
     conn: &C,
-    redis_pool: &RedisPool,
+    redis_conn: &mut RedisConnection,
     map_id: u32,
     start: Option<i32>,
     end: Option<i32>,
@@ -145,12 +152,9 @@ pub async fn leaderboard_into<C: ConnectionTrait + StreamTrait>(
     let start = start.unwrap_or_default();
     let end = end.unwrap_or(-1);
 
-    let player_ids: Vec<i32> = {
-        let mut redis_conn = redis_pool.get().await?;
-        redis_conn
-            .zrange(map_key(map_id, event), start as isize, end as isize)
-            .await?
-    };
+    let player_ids: Vec<i32> = redis_conn
+        .zrange(map_key(map_id, event), start as isize, end as isize)
+        .await?;
 
     if player_ids.is_empty() {
         return Ok(());
@@ -184,11 +188,9 @@ pub async fn leaderboard_into<C: ConnectionTrait + StreamTrait>(
 
     rows.reserve(result.len());
 
-    let mut redis_conn = redis_pool.get().await?;
-
     let ranks = ranks::get_ranks(
         conn,
-        &mut redis_conn,
+        redis_conn,
         result.iter().map(|r| (map_id, r.time)),
         event,
     )
@@ -214,6 +216,7 @@ pub async fn leaderboard<C: ConnectionTrait + StreamTrait>(
     event: OptEvent<'_>,
 ) -> RecordsResult<Vec<Row>> {
     let mut out = Vec::new();
-    leaderboard_into(conn, redis_pool, map_id, start, end, &mut out, event).await?;
+    let mut redis_conn = redis_pool.get().await?;
+    leaderboard_into(conn, &mut redis_conn, map_id, start, end, &mut out, event).await?;
     Ok(out)
 }

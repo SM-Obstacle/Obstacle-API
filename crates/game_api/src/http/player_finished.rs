@@ -237,8 +237,6 @@ where
     })
     .await?;
 
-    let mut redis_conn = redis_pool.get().await.with_api_err()?;
-
     let new = params.body.time;
     let old_time = result.old_record.map(|record| record.time);
     let has_improved = old_time.is_none_or(|old| new < old);
@@ -246,9 +244,9 @@ where
 
     // The SQL transaction is committed, so the leaderboard gets rebuilt from the database, with
     // the new record in it, before the ranks are read.
-    let ranks = ranks::get_ranks(
+    let ranks = ranks::get_ranks_with_pools(
         conn,
-        &mut redis_conn,
+        redis_pool,
         [(map.id, old), (map.id, new)],
         params.event,
     )

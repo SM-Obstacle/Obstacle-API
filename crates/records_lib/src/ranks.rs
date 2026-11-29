@@ -3,16 +3,17 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::{
-    RedisConnection,
+    RedisConnection, RedisPool,
     error::RecordsResult,
     opt_event::OptEvent,
     redis_key::{map_key, map_sync_key},
+    sync,
 };
 use deadpool_redis::redis;
 use entity::{event_edition_records, records};
 use sea_orm::{
-    ColumnTrait as _, ConnectionTrait, EntityTrait, ExprTrait as _, QueryFilter as _, QuerySelect,
-    QueryTrait as _, Select, sea_query::expr,
+    AccessMode, ColumnTrait as _, ConnectionTrait, EntityTrait, ExprTrait as _, QueryFilter as _,
+    QuerySelect, QueryTrait as _, Select, TransactionTrait, sea_query::expr,
 };
 
 /// Selects the records of the provided maps, restricted to the optional event.
@@ -360,6 +361,39 @@ pub async fn get_rank<C: ConnectionTrait>(
 
     // `get_ranks` yields exactly one rank per provided time.
     Ok(ranks.into_iter().next().unwrap_or(1))
+}
+
+/// Gets the ranks of many times at once, like [`get_ranks`], with connections taken from the
+/// pools and released before it returns.
+///
+/// Bringing the leaderboards in sync runs SQL queries while holding a Redis connection, so this
+/// runs in a read-only transaction: the SQL connection is taken before the Redis one. A request
+/// must never wait for a connection of one pool while it holds one of the other, or under load
+/// the requests that hold every Redis connection wait on those that hold every SQL connection,
+/// and the other way round, until the pools time out.
+///
+/// Prefer it over [`get_ranks`] when `conn` is a pool rather than a connection the caller holds.
+pub async fn get_ranks_with_pools<C, I>(
+    conn: &C,
+    redis_pool: &RedisPool,
+    times: I,
+    event: OptEvent<'_>,
+) -> RecordsResult<Vec<i32>>
+where
+    C: TransactionTrait,
+    I: IntoIterator<Item = (u32, i32)>,
+{
+    let times: Vec<(u32, i32)> = times.into_iter().collect();
+
+    if times.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    sync::transaction_with_config(conn, None, Some(AccessMode::ReadOnly), async |txn| {
+        let mut redis_conn = redis_pool.get().await?;
+        get_ranks(txn, &mut redis_conn, times, event).await
+    })
+    .await
 }
 
 /// Gets the time held at each of the provided 1-based leaderboard positions of a map, in the
