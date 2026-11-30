@@ -15,11 +15,13 @@ RUN cargo chef prepare --recipe-path recipe.json
 FROM chef AS builder
 ARG DB_BACKEND=mysql
 COPY --from=planner /code/recipe.json recipe.json
-RUN cargo chef cook --release --no-default-features --features $DB_BACKEND,game-api/request_filter --recipe-path recipe.json
+# Only the services: the graphical client (admin-gui) and its dependencies are never built here.
+RUN cargo chef cook --release --no-default-features --features $DB_BACKEND,game-api/request_filter \
+	-p game-api -p admin -p admin-server -p socc -p migration --recipe-path recipe.json
 COPY ./Cargo.toml ./Cargo.lock ./
 COPY ./crates ./crates
 RUN cargo build --release --no-default-features -F $DB_BACKEND,game-api/request_filter \
-	-p game-api -p admin -p socc -p migration
+	-p game-api -p admin -p admin-server -p socc -p migration
 
 FROM debian:bookworm-slim AS runtime
 RUN apt-get update -y \
@@ -36,6 +38,16 @@ CMD ["/game-api"]
 FROM runtime AS admin
 COPY --from=builder /code/target/release/admin /admin
 ENTRYPOINT ["/admin"]
+
+# The administration server. Its graphical client is never built here: it runs on the
+# machines of the users.
+FROM runtime AS admin-server
+HEALTHCHECK --interval=10m --timeout=40s \
+	CMD curl -fsS --max-time 30 -o /dev/null "http://localhost:${ADMIN_SERVER_PORT:-3100}/health" || exit 1
+COPY --from=builder /code/target/release/admin-server /admin-server
+EXPOSE 3100
+ENTRYPOINT ["/admin-server"]
+CMD ["serve"]
 
 FROM runtime AS socc
 COPY --from=builder /code/target/release/socc /socc

@@ -4,6 +4,7 @@
 #   version:  workspace version (from [workspace.package] in Cargo.toml)
 #   latest:   "true" if the images are tagged "latest"
 #   <svc>_tags: comma-separated list of full image tags, for each service <svc>
+#               (with its dashes replaced by underscores)
 #
 # All images share the workspace version and are tagged <version>-<sha7>. When
 # pushing a tag vX.Y.Z where X.Y.Z is that version, the suffix is dropped. If
@@ -11,7 +12,7 @@
 # "latest" as well.
 set -euo pipefail
 
-services="backend admin socc migrator"
+services="backend admin admin-server socc migrator"
 
 # GHCR requires lowercase names.
 repo="${GITHUB_REPOSITORY:-SM-Obstacle/Obstacle-API}"
@@ -52,5 +53,6 @@ for svc in $services; do
   fi
 
   echo "$svc : $tags"
-  echo "${svc}_tags=$tags" >> "${GITHUB_OUTPUT:-/dev/stdout}"
+  # Output names can't contain dashes: admin-server -> admin_server_tags.
+  echo "${svc//-/_}_tags=$tags" >> "${GITHUB_OUTPUT:-/dev/stdout}"
 done

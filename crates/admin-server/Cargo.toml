@@ -1,0 +1,46 @@
+[package]
+name = "admin-server"
+version.workspace = true
+edition = "2024"
+description = "The administration server: business endpoints to manage the Obstacle API."
+
+[lib]
+name = "admin_server"
+
+[dependencies]
+actix-web = { workspace = true }
+admin-proto = { path = "../admin-proto" }
+anyhow = { workspace = true }
+chrono = { workspace = true }
+clap = { version = "4.6.10", features = ["derive"] }
+deadpool-redis = { workspace = true }
+dotenvy = { workspace = true }
+entity = { path = "../entity" }
+futures = { workspace = true }
+itertools = { workspace = true }
+mkenv = { workspace = true }
+moka = { workspace = true }
+mx-layer = { path = "../mx-layer" }
+rand = { workspace = true }
+records-lib = { path = "../records_lib", features = ["tracing"] }
+reqwest = { workspace = true }
+sea-orm = { workspace = true }
+sea-orm-migration = { version = "2.0.4", features = ["runtime-tokio"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+sha256 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+tokio-util = "0.7.20"
+tracing = { workspace = true }
+tracing-actix-web = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
+
+[dev-dependencies]
+actix-http = "3.22.1"
+test-env = { path = "../test-env" }
+
+[features]
+default = []
+mysql = ["records-lib/mysql", "sea-orm-migration/sqlx-mysql", "test-env/mysql"]
+postgres = ["records-lib/postgres", "sea-orm-migration/sqlx-postgres", "test-env/postgres"]

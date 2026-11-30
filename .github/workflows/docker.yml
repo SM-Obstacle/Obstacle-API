@@ -31,6 +31,7 @@ jobs:
       latest: ${{ steps.tags.outputs.latest }}
       backend_tags: ${{ steps.tags.outputs.backend_tags }}
       admin_tags: ${{ steps.tags.outputs.admin_tags }}
+      admin_server_tags: ${{ steps.tags.outputs.admin_server_tags }}
       socc_tags: ${{ steps.tags.outputs.socc_tags }}
       migrator_tags: ${{ steps.tags.outputs.migrator_tags }}
 
@@ -115,6 +116,21 @@ jobs:
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.version=${{ needs.tags.outputs.version }}
 
+      - name: Build admin-server
+        id: admin-server
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: docker/Dockerfile
+          target: admin-server
+          platforms: ${{ matrix.platform }}
+          build-args: DB_BACKEND=${{ env.DB_BACKEND }}
+          outputs: type=image,name=${{ needs.tags.outputs.registry }}/admin-server,push-by-digest=true,name-canonical=true,push=${{ env.PUSH }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ needs.tags.outputs.version }}
+
       - name: Build socc
         id: socc
         uses: docker/build-push-action@v7
@@ -150,10 +166,11 @@ jobs:
         env:
           BACKEND: ${{ steps.backend.outputs.digest }}
           ADMIN: ${{ steps.admin.outputs.digest }}
+          ADMIN_SERVER: ${{ steps.admin-server.outputs.digest }}
           SOCC: ${{ steps.socc.outputs.digest }}
           MIGRATOR: ${{ steps.migrator.outputs.digest }}
         run: |
-          for pair in "backend=$BACKEND" "admin=$ADMIN" "socc=$SOCC" "migrator=$MIGRATOR"; do
+          for pair in "backend=$BACKEND" "admin=$ADMIN" "admin-server=$ADMIN_SERVER" "socc=$SOCC" "migrator=$MIGRATOR"; do
             svc="${pair%%=*}"
             digest="${pair#*=}"
             mkdir -p "$RUNNER_TEMP/digests/$svc"
@@ -204,12 +221,13 @@ jobs:
           VERSION: ${{ needs.tags.outputs.version }}
           backend_tags: ${{ needs.tags.outputs.backend_tags }}
           admin_tags: ${{ needs.tags.outputs.admin_tags }}
+          admin_server_tags: ${{ needs.tags.outputs.admin_server_tags }}
           socc_tags: ${{ needs.tags.outputs.socc_tags }}
           migrator_tags: ${{ needs.tags.outputs.migrator_tags }}
         run: |
           set -euo pipefail
-          for svc in backend admin socc migrator; do
-            tags_var="${svc}_tags"
+          for svc in backend admin admin-server socc migrator; do
+            tags_var="${svc//-/_}_tags"
 
             args=()
             IFS=, read -ra tags <<<"${!tags_var}"
