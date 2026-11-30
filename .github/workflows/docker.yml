@@ -234,14 +234,18 @@ jobs:
   #
   # The deploy key is restricted on the server to a single forced command, in the
   # deploy user's authorized_keys:
-  #   command="sudo /usr/local/bin/deploy-api",restrict ssh-ed25519 AAAA...
+  #   command="sudo /usr/local/bin/deploy-api \"$SSH_ORIGINAL_COMMAND\"",restrict ssh-ed25519 AAAA...
   # That root-owned script (docker compose pull, run the migrations, then up -d) is
-  # the only thing the key can run, so the workflow sends no command at all.
+  # the only thing the key can run. The only thing the workflow sends is an optional
+  # deploy option, which the script checks against the options it knows:
+  # - stop-backend: stop the backend while the migrations run
   #
   # Settings, in the "production" environment (Settings > Environments):
   # - secrets: DEPLOY_SSH_HOST, DEPLOY_SSH_USER, DEPLOY_SSH_KEY (private key),
   #            DEPLOY_SSH_KNOWN_HOSTS (output of `ssh-keyscan -p <port> <host>`)
-  # - variable: DEPLOY_SSH_PORT (optional, defaults to 22)
+  # - variables: DEPLOY_SSH_PORT (optional, defaults to 22)
+  #              DEPLOY_STOP_BACKEND (optional): "true" to send stop-backend, for
+  #              a release whose migrations require no write to the database
   deploy:
     name: Deploy to production
     needs: [tags, merge]
@@ -275,14 +279,20 @@ jobs:
           SSH_HOST: ${{ secrets.DEPLOY_SSH_HOST }}
           SSH_USER: ${{ secrets.DEPLOY_SSH_USER }}
           SSH_PORT: ${{ vars.DEPLOY_SSH_PORT || '22' }}
+          STOP_BACKEND: ${{ vars.DEPLOY_STOP_BACKEND }}
         run: |
           if [ -z "$SSH_HOST" ] || [ -z "$SSH_USER" ]; then
             echo "::error::DEPLOY_SSH_HOST and DEPLOY_SSH_USER secrets must be set"
             exit 1
           fi
+          option=()
+          if [ "$STOP_BACKEND" = "true" ]; then
+            echo "::notice::The backend is stopped during the migrations (DEPLOY_STOP_BACKEND)"
+            option=(stop-backend)
+          fi
           ssh -T -i ~/.ssh/deploy_key -p "$SSH_PORT" \
             -o StrictHostKeyChecking=yes -o BatchMode=yes -o IdentitiesOnly=yes \
-            "$SSH_USER@$SSH_HOST" < /dev/null
+            "$SSH_USER@$SSH_HOST" "${option[@]}" < /dev/null
 
       - name: Remove the SSH key
         if: always()
