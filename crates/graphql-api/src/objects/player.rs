@@ -1,12 +1,11 @@
 use async_graphql::dataloader::DataLoader;
 use async_graphql::{Enum, ID, connection};
-use entity::{event_edition, event_edition_records, global_records, players, records, role};
+use entity::{global_records, players, records, role};
 use records_lib::{Database, ranks};
 use records_lib::{RedisPool, error::RecordsError, opt_event::OptEvent, sync};
 use sea_orm::{
-    ColumnTrait as _, ConnectionTrait, EntityTrait as _, FromQueryResult, JoinType,
+    ColumnTrait as _, ConnectionTrait, EntityTrait as _, FromQueryResult, PaginatorTrait as _,
     QueryFilter as _, QueryOrder as _, QuerySelect as _, StreamTrait, TransactionTrait,
-    sea_query::{Asterisk, Expr, ExprTrait as _, Func, SelectStatement},
 };
 
 use crate::cursors::RecordDateCursor;
@@ -50,76 +49,10 @@ pub(crate) async fn get_player_records_amount<C: ConnectionTrait>(
     conn: &C,
     player_id: u32,
 ) -> GqlResult<usize> {
-    // This counts the rows of the `global_records` view for the player, without going through the
-    // view. The view finds personal bests with two anti-joins of `records` on itself, and the plan
-    // MariaDB picks for them depends on the sampled index statistics: when it joins on the map
-    // index alone, it reads every record of each map the player played for each of their records,
-    // which took over 30 seconds for players with thousands of attempts on a few maps.
-    //
-    // Here, every access to `records` is a lookup on the player prefix of
-    // `idx_records_on_player_map_time`, so the cost only grows with the player's own records.
-    // Like in the view, a personal best made in an event edition on its original maps is left out.
-    use event_edition as ee;
-    use event_edition_records as eer;
-
-    // The lowest time of the player on each map.
-    let best_times = SelectStatement::new()
-        .column(records::Column::MapId)
-        .expr_as(Func::min(Expr::col(records::Column::Time)), "time")
-        .from(records::Entity)
-        .and_where(records::Column::RecordPlayerId.eq(player_id))
-        .group_by_col(records::Column::MapId)
-        .take();
-
-    // The personal best of the player on each map: the latest record with the lowest time.
-    let pbs = SelectStatement::new()
-        .column(("r", records::Column::MapId))
-        .expr_as(
-            Func::max(Expr::col(("r", records::Column::RecordId))),
-            "record_id",
-        )
-        .from_as(records::Entity, "r")
-        .join_subquery(
-            JoinType::InnerJoin,
-            best_times,
-            "best",
-            Expr::col(("best", records::Column::MapId))
-                .equals(("r", records::Column::MapId))
-                .and(Expr::col(("best", "time")).equals(("r", records::Column::Time))),
-        )
-        .and_where(Expr::col(("r", records::Column::RecordPlayerId)).eq(player_id))
-        .group_by_col(("r", records::Column::MapId))
-        .take();
-
-    // Whether the personal best was made in an event edition on its original maps.
-    let in_original_event = SelectStatement::new()
-        .expr(Expr::val(1))
-        .from(eer::Entity)
-        .inner_join(
-            ee::Entity,
-            Expr::col((ee::Entity, ee::Column::EventId))
-                .equals((eer::Entity, eer::Column::EventId))
-                .and(
-                    Expr::col((ee::Entity, ee::Column::Id))
-                        .equals((eer::Entity, eer::Column::EditionId)),
-                ),
-        )
-        .and_where(Expr::col((eer::Entity, eer::Column::RecordId)).equals(("pb", "record_id")))
-        .and_where(Expr::col((ee::Entity, ee::Column::NonOriginalMaps)).eq(0))
-        .take();
-
-    let count = SelectStatement::new()
-        .expr_as(Func::count(Expr::col(Asterisk)), "num_items")
-        .from_subquery(pbs, "pb")
-        .and_where(Expr::exists(in_original_event).not())
-        .take();
-
-    let amount = conn
-        .query_one(&count)
-        .await?
-        .map(|row| row.try_get::<i64>("", "num_items"))
-        .transpose()?
-        .unwrap_or(0);
+    let amount = global_records::Entity::find()
+        .filter(global_records::Column::RecordPlayerId.eq(player_id))
+        .count(conn)
+        .await?;
     Ok(amount as usize)
 }
 
