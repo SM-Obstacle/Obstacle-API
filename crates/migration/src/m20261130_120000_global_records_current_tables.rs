@@ -27,7 +27,7 @@ use crate::m20250806_191954_create_views::view_creation;
 
 /// The columns copied from `records` into both current tables.
 const COLS: &str = "record_id, record_player_id, map_id, time, respawn_count, record_date, \
-                    flags, try_count, event_record_id";
+                    flags, try_count, event_record_id, modeversion";
 
 /// Whether the map `{map}` is the event version of an original map, so its records stay out of
 /// `global_records`.
@@ -48,7 +48,7 @@ fn insert_global_best(filter: &str) -> String {
     format!(
         "insert into global_records ({COLS}) \
         select g.record_id, g.record_player_id, g.map_id, g.time, g.respawn_count, \
-            g.record_date, g.flags, g.try_count, g.event_record_id \
+            g.record_date, g.flags, g.try_count, g.event_record_id, g.modeversion \
         from ( \
             select max(b.record_id) as record_id \
             from records b \
@@ -74,7 +74,8 @@ fn insert_global_event_best(filter: &str) -> String {
     format!(
         "insert into global_event_records ({COLS}, event_id, edition_id) \
         select g.record_id, g.record_player_id, g.map_id, g.time, g.respawn_count, \
-            g.record_date, g.flags, g.try_count, g.event_record_id, ge.event_id, ge.edition_id \
+            g.record_date, g.flags, g.try_count, g.event_record_id, g.modeversion, \
+            ge.event_id, ge.edition_id \
         from ( \
             select max(b.record_id) as record_id \
             from records b \
@@ -182,7 +183,7 @@ fn triggers() -> [(&'static str, String); 9] {
                         insert into global_records ({COLS}) \
                         select new.record_id, new.record_player_id, new.map_id, new.time, \
                             new.respawn_count, new.record_date, new.flags, new.try_count, \
-                            new.event_record_id \
+                            new.event_record_id, new.modeversion \
                         from dual \
                         where not exists (select 1 from global_records g \
                             where g.map_id = new.map_id \
@@ -233,7 +234,7 @@ fn triggers() -> [(&'static str, String); 9] {
                         and (g.time > r.time or (g.time = r.time and g.record_id < r.record_id)); \
                     insert into global_event_records ({COLS}, event_id, edition_id) \
                     select r.record_id, r.record_player_id, r.map_id, r.time, r.respawn_count, \
-                        r.record_date, r.flags, r.try_count, r.event_record_id, \
+                        r.record_date, r.flags, r.try_count, r.event_record_id, r.modeversion, \
                         new.event_id, new.edition_id \
                     from records r \
                     where r.record_id = new.record_id \
@@ -337,6 +338,7 @@ const CREATE_GLOBAL_RECORDS: &str = "create table global_records ( \
         flags int(11) unsigned not null default 0, \
         try_count int(11) unsigned default null, \
         event_record_id int(10) unsigned default null, \
+        modeversion varchar(11) default null, \
         primary key (map_id, record_player_id), \
         unique key uk_global_records_record (record_id), \
         key idx_global_records_on_map_time (map_id, time, record_date, record_id), \
@@ -357,6 +359,7 @@ const CREATE_GLOBAL_EVENT_RECORDS: &str = "create table global_event_records ( \
         flags int(11) unsigned not null default 0, \
         try_count int(11) unsigned default null, \
         event_record_id int(10) unsigned default null, \
+        modeversion varchar(11) default null, \
         event_id int(11) unsigned not null, \
         edition_id int(11) unsigned not null, \
         primary key (event_id, edition_id, map_id, record_player_id), \
