@@ -286,7 +286,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "admin"
-version = "1.8.0"
+version = "1.8.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -986,9 +986,9 @@ dependencies = [
 
 [[package]]
 name = "brotli-decompressor"
-version = "6.4.0"
+version = "6.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "664148598c930650998ef56df301329ffe7b4cdb02d49b2a3fca3bcaf2185bcb"
+checksum = "50986a054f56ca3e15382f3c09abee2bf494c00311b238daae118a06bc1c15f1"
 dependencies = [
  "alloc-no-stdlib",
  "alloc-stdlib",
@@ -1160,7 +1160,7 @@ dependencies = [
 
 [[package]]
 name = "compute-player-map-ranking"
-version = "1.8.0"
+version = "1.8.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1653,7 +1653,7 @@ checksum = "1aaf95b3e5c8f23aa320147307562d361db0ae0d51242340f558153b4eb2439b"
 
 [[package]]
 name = "dsc_webhook"
-version = "1.8.0"
+version = "1.8.1"
 dependencies = [
  "actix-web",
  "serde",
@@ -1696,7 +1696,7 @@ dependencies = [
 
 [[package]]
 name = "entity"
-version = "1.8.0"
+version = "1.8.1"
 dependencies = [
  "nom",
  "sea-orm",
@@ -1931,7 +1931,7 @@ dependencies = [
 
 [[package]]
 name = "game-api"
-version = "1.8.0"
+version = "1.8.1"
 dependencies = [
  "actix-cors",
  "actix-http",
@@ -2040,7 +2040,7 @@ checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 
 [[package]]
 name = "graphql-api"
-version = "1.8.0"
+version = "1.8.1"
 dependencies = [
  "anyhow",
  "async-graphql",
@@ -2058,7 +2058,7 @@ dependencies = [
  "sea-orm",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "test-env",
  "tokio",
  "tracing",
@@ -2067,7 +2067,7 @@ dependencies = [
 
 [[package]]
 name = "graphql-schema-generator"
-version = "1.8.0"
+version = "1.8.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -2525,9 +2525,9 @@ dependencies = [
 
 [[package]]
 name = "ipnet"
-version = "2.12.2"
+version = "2.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "791930b43c0d5973160d90a8f3894509f2b273430f5c5c73b668636d0287c5c0"
+checksum = "007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433"
 
 [[package]]
 name = "is-terminal"
@@ -2847,7 +2847,7 @@ dependencies = [
 
 [[package]]
 name = "migration"
-version = "1.8.0"
+version = "1.8.1"
 dependencies = [
  "entity",
  "sea-orm",
@@ -2950,7 +2950,7 @@ checksum = "e94e1e6445d314f972ff7395df2de295fe51b71821694f0b0e1e79c4f12c8577"
 
 [[package]]
 name = "mx-layer"
-version = "1.8.0"
+version = "1.8.1"
 dependencies = [
  "anyhow",
  "futures",
@@ -3301,7 +3301,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "player-map-ranking"
-version = "1.8.0"
+version = "1.8.1"
 dependencies = [
  "anyhow",
  "entity",
@@ -3593,7 +3593,7 @@ dependencies = [
 
 [[package]]
 name = "records-lib"
-version = "1.8.0"
+version = "1.8.1"
 dependencies = [
  "chrono",
  "cron",
@@ -3697,7 +3697,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "request_filter"
-version = "1.8.0"
+version = "1.8.1"
 dependencies = [
  "actix-web",
  "dsc_webhook",
@@ -4206,9 +4206,9 @@ dependencies = [
 
 [[package]]
 name = "sha2"
-version = "0.11.2"
+version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b0e5c7d67bc53f435386b2130fdc900488c5703770f6d8a4633060e34288a27"
+checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
@@ -4304,7 +4304,7 @@ dependencies = [
 
 [[package]]
 name = "socc"
-version = "1.8.0"
+version = "1.8.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4383,7 +4383,7 @@ dependencies = [
  "rust_decimal",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "smallvec",
  "thiserror 2.0.21",
  "time",
@@ -4422,7 +4422,7 @@ dependencies = [
  "quote",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "sqlx-core",
  "sqlx-mysql",
  "sqlx-postgres",
@@ -4455,7 +4455,7 @@ dependencies = [
  "rust_decimal",
  "serde",
  "sha1",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "sqlx-core",
  "thiserror 2.0.21",
  "time",
@@ -4491,7 +4491,7 @@ dependencies = [
  "rust_decimal",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "smallvec",
  "sqlx-core",
  "stringprep",
@@ -4705,7 +4705,7 @@ dependencies = [
 
 [[package]]
 name = "test-env"
-version = "1.8.0"
+version = "1.8.1"
 dependencies = [
  "anyhow",
  "dotenvy",
