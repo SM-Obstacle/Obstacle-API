@@ -20,6 +20,7 @@ mod m20261015_230631_add_checkpoint_times_index;
 mod m20261119_120000_add_ranking_period_is_global;
 mod m20261127_120000_ranking_scores_current_and_history;
 mod m20261129_120000_add_records_player_date_index;
+mod m20261130_120000_global_records_current_tables;
 
 use sea_orm_migration::prelude::*;
 
@@ -53,6 +54,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261119_120000_add_ranking_period_is_global::Migration),
             Box::new(m20261127_120000_ranking_scores_current_and_history::Migration),
             Box::new(m20261129_120000_add_records_player_date_index::Migration),
+            Box::new(m20261130_120000_global_records_current_tables::Migration),
         ]
     }
 }

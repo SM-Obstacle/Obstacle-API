@@ -4,6 +4,11 @@ use sea_orm::entity::prelude::*;
 
 use crate::records;
 
+/// The personal best of each player on each map of each event edition, among the records attached
+/// to the edition through `event_edition_records`.
+///
+/// Like [`global_records`](crate::global_records), this is a "current" table derived from
+/// `records`, maintained by database triggers, so it can't be written from here.
 #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
 #[sea_orm(table_name = "global_event_records")]
 pub struct Model {
@@ -144,7 +149,7 @@ impl From<Model> for records::Model {
             flags: value.flags,
             try_count: value.try_count,
             event_record_id: value.event_record_id,
-            // TODO: add mode version in global_event_records view
+            // TODO: add mode version in the global records tables
             modeversion: None,
         }
     }

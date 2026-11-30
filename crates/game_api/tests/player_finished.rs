@@ -129,7 +129,7 @@ async fn single_try() -> anyhow::Result<()> {
 /// Test: /player/finished of that player on the map, many times
 /// Expected: the API response for each request should be coherent,
 /// and database should contain the inserted records with their CP times.
-/// The global_records view should return the PB of the players.
+/// The global_records table should hold the PB of the players.
 #[tokio::test]
 async fn many_tries() -> anyhow::Result<()> {
     struct TimeWithExpectedResponse {
@@ -269,7 +269,7 @@ async fn many_tries() -> anyhow::Result<()> {
             }),
         );
 
-        // Check PB record (global_records view)
+        // Check PB record (global_records table)
         let initial_pb_record = times.iter().min_by_key(|time| time.time).unwrap();
         let pb_record_from_db = global_records::Entity::find()
             .filter(
