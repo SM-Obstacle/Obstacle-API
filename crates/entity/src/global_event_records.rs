@@ -2,8 +2,13 @@ use std::{future::ready, pin::Pin};
 
 use sea_orm::entity::prelude::*;
 
-use crate::records;
+use crate::{records, types::ModeVersion};
 
+/// The personal best of each player on each map of each event edition, among the records attached
+/// to the edition through `event_edition_records`.
+///
+/// Like [`global_records`](crate::global_records), this is a "current" table derived from
+/// `records`, maintained by database triggers, so it can't be written from here.
 #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
 #[sea_orm(table_name = "global_event_records")]
 pub struct Model {
@@ -17,6 +22,8 @@ pub struct Model {
     pub flags: u32,
     pub try_count: Option<u32>,
     pub event_record_id: Option<u32>,
+    /// The version of the Obstacle mode in which the player made this record.
+    pub modeversion: Option<ModeVersion>,
     pub event_id: u32,
     pub edition_id: u32,
 }
@@ -144,8 +151,7 @@ impl From<Model> for records::Model {
             flags: value.flags,
             try_count: value.try_count,
             event_record_id: value.event_record_id,
-            // TODO: add mode version in global_event_records view
-            modeversion: None,
+            modeversion: value.modeversion,
         }
     }
 }

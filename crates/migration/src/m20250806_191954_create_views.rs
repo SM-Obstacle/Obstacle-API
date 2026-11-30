@@ -1,4 +1,4 @@
-mod view_creation;
+pub(crate) mod view_creation;
 
 use sea_orm::{EntityTrait as _, PaginatorTrait as _};
 use sea_orm_migration::prelude::*;

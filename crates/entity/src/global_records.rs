@@ -2,8 +2,17 @@ use std::{future::ready, pin::Pin};
 
 use sea_orm::entity::prelude::*;
 
-use crate::records;
+use crate::{records, types::ModeVersion};
 
+/// The personal best of each player on each map, among all their records.
+///
+/// This is a "current" table derived from `records`, which keeps the whole history. It is
+/// maintained by database triggers on `records`, `event_edition_maps` and `event_edition`, so it
+/// can't be written from here.
+///
+/// On equal times, the most recent record is kept. The event versions of an original map, in an
+/// edition with `non_original_maps = 0` (like the `_benchmark` maps of the Benchmark 2), have no
+/// row: their records are already saved on the original maps.
 #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
 #[sea_orm(table_name = "global_records")]
 pub struct Model {
@@ -17,6 +26,8 @@ pub struct Model {
     pub flags: u32,
     pub try_count: Option<u32>,
     pub event_record_id: Option<u32>,
+    /// The version of the Obstacle mode in which the player made this record.
+    pub modeversion: Option<ModeVersion>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -128,8 +139,7 @@ impl From<Model> for records::Model {
             flags: value.flags,
             try_count: value.try_count,
             event_record_id: value.event_record_id,
-            // TODO: add mode version in global_event_records view
-            modeversion: None,
+            modeversion: value.modeversion,
         }
     }
 }

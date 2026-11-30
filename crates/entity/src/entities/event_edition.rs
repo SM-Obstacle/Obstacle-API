@@ -38,8 +38,8 @@ pub struct Model {
     pub save_non_event_record: i8,
     /// Flag to know if the edition doesn't have any original map.
     ///
-    /// This is used by the `global_records` view to retrieve the records of the events that don't
-    /// have original maps.
+    /// When it is 0, the maps of the edition that have an original map are left out of the
+    /// `global_records` table: their records are already saved on the original maps.
     pub non_original_maps: i8,
     /// The foreign key to the in-game parameters of this event edition.
     pub ingame_params_id: Option<i32>,
