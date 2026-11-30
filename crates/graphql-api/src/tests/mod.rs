@@ -2,6 +2,7 @@ mod queryroot_maps_connection;
 mod queryroot_players_connection;
 mod queryroot_records_connection;
 
+mod best_time_history;
 mod maps_records_connection;
 mod players_records_connection;
 mod records_amount;

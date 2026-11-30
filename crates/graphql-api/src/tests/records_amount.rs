@@ -22,14 +22,17 @@ use crate::objects::{
     player::get_player_records_amount,
 };
 
-fn date(hour: u32) -> chrono::NaiveDateTime {
+pub(super) fn date(hour: u32) -> chrono::NaiveDateTime {
     chrono::Utc
         .with_ymd_and_hms(2026, 11, 22, hour, 0, 0)
         .unwrap()
         .naive_utc()
 }
 
-async fn insert_players<C: ConnectionTrait>(conn: &C, amount: u32) -> anyhow::Result<()> {
+pub(super) async fn insert_players<C: ConnectionTrait>(
+    conn: &C,
+    amount: u32,
+) -> anyhow::Result<()> {
     players::Entity::insert_many((1..=amount).map(|id| players::ActiveModel {
         id: Set(id),
         login: Set(format!("player_{id}_login")),
@@ -43,7 +46,7 @@ async fn insert_players<C: ConnectionTrait>(conn: &C, amount: u32) -> anyhow::Re
     Ok(())
 }
 
-async fn insert_maps<C: ConnectionTrait>(conn: &C, uids: &[&str]) -> anyhow::Result<()> {
+pub(super) async fn insert_maps<C: ConnectionTrait>(conn: &C, uids: &[&str]) -> anyhow::Result<()> {
     maps::Entity::insert_many(uids.iter().zip(1..).map(|(uid, id)| maps::ActiveModel {
         id: Set(id),
         game_id: Set((*uid).to_owned()),
@@ -56,7 +59,7 @@ async fn insert_maps<C: ConnectionTrait>(conn: &C, uids: &[&str]) -> anyhow::Res
     Ok(())
 }
 
-struct Record {
+pub(super) struct Record {
     record_id: u32,
     player_id: u32,
     map_id: u32,
@@ -67,7 +70,7 @@ struct Record {
 }
 
 impl Record {
-    fn new(record_id: u32, player_id: u32, map_id: u32, time: i32, hour: u32) -> Self {
+    pub(super) fn new(record_id: u32, player_id: u32, map_id: u32, time: i32, hour: u32) -> Self {
         Self {
             record_id,
             player_id,
@@ -78,13 +81,16 @@ impl Record {
         }
     }
 
-    fn copied_from(mut self, event_record_id: u32) -> Self {
+    pub(super) fn copied_from(mut self, event_record_id: u32) -> Self {
         self.event_record_id = Some(event_record_id);
         self
     }
 }
 
-async fn insert_records<C: ConnectionTrait>(conn: &C, records: Vec<Record>) -> anyhow::Result<()> {
+pub(super) async fn insert_records<C: ConnectionTrait>(
+    conn: &C,
+    records: Vec<Record>,
+) -> anyhow::Result<()> {
     records::Entity::insert_many(records.into_iter().map(|r| records::ActiveModel {
         record_id: Set(r.record_id),
         record_player_id: Set(r.player_id),
@@ -104,7 +110,7 @@ async fn insert_records<C: ConnectionTrait>(conn: &C, records: Vec<Record>) -> a
 /// Inserts the event with ID 1 and its edition with ID 1, containing the provided maps.
 ///
 /// Each map is given as `(map_id, original_map_id)`.
-async fn insert_event<C: ConnectionTrait>(
+pub(super) async fn insert_event<C: ConnectionTrait>(
     conn: &C,
     save_non_event_record: bool,
     non_original_maps: bool,
@@ -148,7 +154,7 @@ async fn insert_event<C: ConnectionTrait>(
     Ok(())
 }
 
-async fn insert_event_records<C: ConnectionTrait>(
+pub(super) async fn insert_event_records<C: ConnectionTrait>(
     conn: &C,
     record_ids: &[u32],
 ) -> anyhow::Result<()> {

@@ -7,8 +7,14 @@ use crate::{
     error::GqlResult,
     loaders::{event_edition_map::EventEditionMapLoader, map::MapLoader},
     objects::{
-        event_edition::EventEdition, map::Map, medal_times::MedalTimes,
-        ranked_record::RankedRecord, records_filter::RecordsFilter, sort::MapRecordSort,
+        best_time_history::{BestTimeHistoryEntry, get_best_time_history},
+        event_edition::EventEdition,
+        map::Map,
+        medal_times::MedalTimes,
+        ranked_record::RankedRecord,
+        records_filter::RecordsFilter,
+        sort::MapRecordSort,
+        sort_order::SortOrder,
         sort_state::SortState,
     },
 };
@@ -100,6 +106,25 @@ impl EventEditionMap<'_> {
         };
 
         Ok(map)
+    }
+
+    /// The history of the best time of the map in this edition: every event record that beat the
+    /// R1 of the edition at the moment it was made.
+    ///
+    /// The entries are sorted by date, oldest first unless `order` is `DESCENDING`.
+    async fn best_time_history(
+        &self,
+        ctx: &async_graphql::Context<'_>,
+        order: Option<SortOrder>,
+    ) -> GqlResult<Vec<BestTimeHistoryEntry>> {
+        let conn = ctx.data_unchecked::<DbConn>();
+        get_best_time_history(
+            conn,
+            self.map.inner.id,
+            OptEvent::new(&self.edition.event.inner, &self.edition.inner),
+            order,
+        )
+        .await
     }
 
     async fn records(

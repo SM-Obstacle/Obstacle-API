@@ -1,3 +1,4 @@
+pub mod best_time_history;
 pub mod checkpoint_time;
 pub mod medal_times;
 pub mod ranked_record;

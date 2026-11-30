@@ -34,10 +34,19 @@ use crate::{
         map_score::MapScoreLoader, player::PlayerLoader,
     },
     objects::{
-        checkpoint_time::CheckpointTime, event_edition::EventEdition, mx_id_status::MxIdStatus,
-        player::Player, player_rating::PlayerRating, ranked_record::RankedRecord,
-        records_filter::RecordsFilter, related_edition::RelatedEdition, sort::MapRecordSort,
-        sort_order::SortOrder, sort_state::SortState, sortable_fields::MapRecordSortableField,
+        best_time_history::{BestTimeHistoryEntry, get_best_time_history},
+        checkpoint_time::CheckpointTime,
+        event_edition::EventEdition,
+        mx_id_status::MxIdStatus,
+        player::Player,
+        player_rating::PlayerRating,
+        ranked_record::RankedRecord,
+        records_filter::RecordsFilter,
+        related_edition::RelatedEdition,
+        sort::MapRecordSort,
+        sort_order::SortOrder,
+        sort_state::SortState,
+        sortable_fields::MapRecordSortableField,
     },
     utils::{
         page_input::{PaginationInput, apply_cursor_input},
@@ -596,6 +605,19 @@ impl Map {
 
         // A map nobody rated yet has no average.
         Ok(ratings.unwrap_or_default())
+    }
+
+    /// The history of the best time of the map: every record that beat the R1 at the moment it
+    /// was made.
+    ///
+    /// The entries are sorted by date, oldest first unless `order` is `DESCENDING`.
+    async fn best_time_history(
+        &self,
+        ctx: &async_graphql::Context<'_>,
+        order: Option<SortOrder>,
+    ) -> GqlResult<Vec<BestTimeHistoryEntry>> {
+        let conn = ctx.data_unchecked::<DbConn>();
+        get_best_time_history(conn, self.inner.id, Default::default(), order).await
     }
 
     async fn records(
