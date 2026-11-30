@@ -44,6 +44,7 @@ use crate::{
         player_filter::PlayersFilter,
         player_with_score::PlayerWithScore,
         ranked_record::RankedRecord,
+        record::Record,
         records_filter::RecordsFilter,
         sort::{PlayerMapRankingSort, UnorderedRecordSort},
         sort_order::SortOrder,
@@ -487,6 +488,102 @@ pub(crate) async fn get_records_connection<C: ConnectionTrait + TransactionTrait
     .await
 }
 
+/// Returns a page of all the records of a player on a map, not only their personal best.
+///
+/// A player can have thousands of records on a single map (more than 5000 for the most active
+/// ones), hence the pagination. The records are ordered by date like the other records
+/// connections, using the `(record_player_id, map_id, record_date)` index.
+pub(crate) async fn get_records_history_connection<C>(
+    conn: &C,
+    player_id: u32,
+    map_id: u32,
+    connection_parameters: ConnectionParameters<RecordDateCursor>,
+    sort: Option<UnorderedRecordSort>,
+) -> GqlResult<connection::Connection<ID, Record>>
+where
+    C: ConnectionTrait + TransactionTrait,
+{
+    let pagination_input = PaginationInput::try_from_input(connection_parameters)?;
+
+    // Same convention as the other records connections: the most recent records come first by
+    // default.
+    let is_sort_asc = matches!(
+        sort,
+        Some(UnorderedRecordSort {
+            field: UnorderedRecordSortableField::Date,
+            order: Some(SortOrder::Descending),
+        })
+    );
+
+    // The PB and the page are read in the same snapshot, so a record saved in between can't
+    // leave the page without any PB.
+    sync::transaction_with_config(
+        conn,
+        None,
+        Some(sea_orm::AccessMode::ReadOnly),
+        async |txn| {
+            // Same rule as `global_records`: on equal times, the most recent record is the PB.
+            // The best time is looked up first: it's a single read of the
+            // `(record_player_id, map_id, time)` index, and only the few records with that
+            // time are sorted then, instead of all the records of the player on the map.
+            let best_time = records::Entity::find()
+                .select_only()
+                .expr(records::Column::Time.min())
+                .filter(records::Column::RecordPlayerId.eq(player_id))
+                .filter(records::Column::MapId.eq(map_id))
+                .into_query();
+
+            let pb_id: Option<u32> = records::Entity::find()
+                .select_only()
+                .column(records::Column::RecordId)
+                .filter(records::Column::RecordPlayerId.eq(player_id))
+                .filter(records::Column::MapId.eq(map_id))
+                .filter(records::Column::Time.in_subquery(best_time))
+                .order_by_desc(records::Column::RecordDate)
+                .order_by_desc(records::Column::RecordId)
+                .into_tuple()
+                .one(txn)
+                .await?;
+
+            let mut query = records::Entity::find()
+                .filter(records::Column::RecordPlayerId.eq(player_id))
+                .filter(records::Column::MapId.eq(map_id))
+                .paginate_cursor_by((records::Column::RecordDate, records::Column::RecordId));
+
+            apply_cursor_input(&mut query, &pagination_input);
+
+            if is_sort_asc {
+                query.asc();
+            } else {
+                query.desc();
+            }
+
+            let PaginationResult {
+                mut connection,
+                iter: records,
+            } = get_paginated(txn, query, &pagination_input).await?;
+
+            connection.edges.extend(records.map(|record| {
+                connection::Edge::new(
+                    ID(RecordDateCursor {
+                        record_date: record.record_date.and_utc(),
+                        data: record.record_id,
+                        scan: None,
+                    }
+                    .encode_cursor()),
+                    Record {
+                        is_pb: pb_id == Some(record.record_id),
+                        inner: record,
+                    },
+                )
+            }));
+
+            Ok(connection)
+        },
+    )
+    .await
+}
+
 #[async_graphql::Object]
 impl QueryRoot {
     async fn event_edition_from_mx_id(
@@ -778,6 +875,62 @@ impl QueryRoot {
                     Default::default(),
                     sort,
                     filter,
+                )
+                .await
+            },
+        )
+        .await
+        .map_err(error::map_gql_err)
+    }
+
+    /// Returns the history of the records of a player on a map.
+    ///
+    /// Unlike the other records connections, it isn't limited to the personal best of the
+    /// player: it also returns the records they made before and after it.
+    #[allow(clippy::too_many_arguments)]
+    async fn records_history(
+        &self,
+        ctx: &async_graphql::Context<'_>,
+        #[graphql(desc = "The login of the player")] login: String,
+        #[graphql(desc = "The UID of the map")] map_uid: String,
+        #[graphql(desc = "Cursor to fetch records after (for forward pagination)")] after: Option<
+            String,
+        >,
+        #[graphql(desc = "Cursor to fetch records before (for backward pagination)")]
+        before: Option<String>,
+        #[graphql(desc = "Number of records to fetch (default: 50, max: 100)")] first: Option<i32>,
+        #[graphql(desc = "Number of records to fetch from the end (for backward pagination)")] last: Option<i32>,
+        sort: Option<UnorderedRecordSort>,
+    ) -> GqlResult<connection::Connection<ID, Record>> {
+        let conn = ctx.data_unchecked::<DbConn>();
+
+        connection::query_with(
+            after,
+            before,
+            first,
+            last,
+            |after, before, first, last| async move {
+                let player = players::Entity::find()
+                    .filter(players::Column::Login.eq(&login))
+                    .one(conn)
+                    .await?
+                    .ok_or_else(|| ApiGqlError::from_player_not_found_error(login))?;
+
+                let map = records_lib::map::get_map_from_uid(conn, &map_uid)
+                    .await?
+                    .ok_or_else(|| ApiGqlError::from_map_not_found_error(map_uid))?;
+
+                get_records_history_connection(
+                    conn,
+                    player.id,
+                    map.id,
+                    ConnectionParameters {
+                        after,
+                        before,
+                        first,
+                        last,
+                    },
+                    sort,
                 )
                 .await
             },

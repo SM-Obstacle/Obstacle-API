@@ -9,3 +9,4 @@ mod records_connection_ranks;
 mod records_rank_filter;
 
 mod mappack_leaderboard_connection;
+mod records_history_connection;
